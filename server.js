@@ -1,0 +1,313 @@
+const path = require("path");
+require("dotenv").config({ path: path.join(__dirname, ".env") });
+const crypto = require("crypto");
+const express = require("express");
+const cors = require("cors");
+const mongoose = require("mongoose");
+const bcrypt = require("bcryptjs");
+const jwt = require("jsonwebtoken");
+const multer = require("multer");
+const { spawnSync } = require("child_process");
+
+const User = require("./models/User");
+const EnrollmentInvite = require("./models/EnrollmentInvite");
+const Session = require("./models/Session");
+const QrCheckin = require("./models/QrCheckin");
+const Attendance = require("./models/Attendance");
+const { auth, requireRole, serviceAuth } = require("./middleware/auth");
+const { haversineMeters } = require("./utils/geo");
+
+const app = express();
+app.use(cors({ origin: process.env.CLIENT_URL || "http://localhost:5173", credentials: true }));
+app.use(express.json({ limit: "2mb" }));
+app.use("/uploads", express.static(path.join(__dirname, "uploads")));
+
+const faceStorage = multer.diskStorage({
+  destination: path.join(__dirname, "uploads", "faces"),
+  filename: (_req, file, cb) => {
+    const safeType = (file.mimetype || "").split("/")[1]?.replace(/[^a-z0-9]/gi, "") || "jpg";
+    cb(null, `${Date.now()}-${crypto.randomBytes(6).toString("hex")}.${safeType}`);
+  }
+});
+const attendanceStorage = multer.diskStorage({
+  destination: path.join(__dirname, "uploads", "attendance"),
+  filename: (_req, file, cb) => {
+    const ext = (file.originalname.match(/\.[a-z0-9]+$/i) || [".jpg"])[0];
+    cb(null, `${Date.now()}-${crypto.randomBytes(8).toString("hex")}${ext}`);
+  }
+});
+const imageFilter = (_req, file, cb) => {
+  cb(null, /^image\/(jpeg|png|jpg|webp)$/.test(file.mimetype));
+};
+const faceUpload = multer({ storage: faceStorage, fileFilter: imageFilter, limits: { fileSize: 8 * 1024 * 1024 } });
+const attendanceUpload = multer({ storage: attendanceStorage, fileFilter: imageFilter, limits: { fileSize: 12 * 1024 * 1024 } });
+
+function signToken(user) {
+  return jwt.sign({ sub: user._id, role: user.role }, process.env.JWT_SECRET, { expiresIn: "7d" });
+}
+
+function publicUser(user) {
+  return {
+    id: user._id, fullName: user.fullName, studentId: user.studentId,
+    department: user.department, field: user.field, semester: user.semester,
+    email: user.email, phone: user.phone, role: user.role, faceImageUrl: user.faceImageUrl
+  };
+}
+
+function faceDetectImage(imagePath) {
+  const script = path.join(__dirname, "..", "face-service", "detect_face.py");
+  const python = process.env.PYTHON_EXECUTABLE || "python";
+  const result = spawnSync(python, [script, imagePath], { encoding: "utf8", timeout: 15000 });
+  if (result.error) return { ok: false, message: "Face validation service unavailable. Install Python OpenCV dependencies." };
+  if (result.status !== 0) return { ok: false, message: (result.stderr || "No clear face detected").trim() };
+  return { ok: true };
+}
+
+app.post("/api/auth/register", faceUpload.single("faceImage"), async (req, res) => {
+  try {
+    const { role = "student", adminSecretCode, invite, fullName, studentId, department, field, semester, email, phone, password } = req.body;
+    if (!["student", "admin"].includes(role)) return res.status(400).json({ message: "Invalid role" });
+    if (role === "admin") {
+      if (!process.env.ADMIN_SECRET_CODE || adminSecretCode !== process.env.ADMIN_SECRET_CODE) {
+        return res.status(403).json({ message: "Invalid admin secret code" });
+      }
+    }
+    if (role === "student") {
+      if (invite) {
+        const validInvite = await EnrollmentInvite.findOne({
+          inviteToken: invite, isActive: true, expiresAt: { $gt: new Date() }
+        });
+        if (!validInvite) return res.status(400).json({ message: "Enrollment invite is invalid or expired" });
+      }
+      if (!studentId || !req.file) return res.status(400).json({ message: "Student ID and face photo are required" });
+      const detected = faceDetectImage(req.file.path);
+      if (!detected.ok) return res.status(400).json({ message: detected.message });
+    }
+    if (!fullName || !email || !password) return res.status(400).json({ message: "Full name, email and password are required" });
+    if (await User.findOne({ email: email.toLowerCase() })) return res.status(409).json({ message: "Email is already registered" });
+    if (role === "student" && await User.findOne({ studentId })) return res.status(409).json({ message: "Student ID is already registered" });
+    const user = await User.create({
+      fullName, studentId: role === "student" ? studentId : undefined,
+      department: department || field || "", field: field || department || "", semester,
+      email, phone, passwordHash: await bcrypt.hash(password, 12),
+      role, faceImageUrl: req.file ? `/uploads/faces/${req.file.filename}` : ""
+    });
+    res.status(201).json({ token: signToken(user), user: publicUser(user) });
+  } catch (error) {
+    res.status(500).json({ message: error.message });
+  }
+});
+
+app.post("/api/auth/login", async (req, res) => {
+  try {
+    const { email, password } = req.body;
+    const user = await User.findOne({ email: (email || "").toLowerCase() });
+    if (!user || !(await bcrypt.compare(password || "", user.passwordHash))) {
+      return res.status(401).json({ message: "Invalid email or password" });
+    }
+    res.json({ token: signToken(user), user: publicUser(user) });
+  } catch (error) {
+    res.status(500).json({ message: error.message });
+  }
+});
+
+app.get("/api/auth/me", auth, (req, res) => res.json({ user: publicUser(req.user) }));
+
+app.post("/api/invites", auth, requireRole("admin"), async (req, res) => {
+  const expiresAt = new Date(Date.now() + (Number(req.body.validityMinutes) || 60) * 60000);
+  const invite = await EnrollmentInvite.create({
+    inviteToken: crypto.randomBytes(24).toString("hex"),
+    createdBy: req.user._id,
+    expiresAt
+  });
+  res.status(201).json({
+    inviteToken: invite.inviteToken,
+    expiresAt: invite.expiresAt,
+    url: `${process.env.CLIENT_URL || "http://localhost:5173"}/register?invite=${invite.inviteToken}`
+  });
+});
+
+app.post("/api/sessions", auth, requireRole("admin"), async (req, res) => {
+  const title = req.body.title || req.body.className;
+  const validityMinutes = Math.min(Math.max(Number(req.body.validityMinutes) || 10, 1), 180);
+  if (!title) return res.status(400).json({ message: "Class title is required" });
+  const session = await Session.create({
+    title, className: title, createdBy: req.user._id,
+    qrToken: crypto.randomBytes(24).toString("hex"),
+    expiresAt: new Date(Date.now() + validityMinutes * 60000)
+  });
+  res.status(201).json({
+    ...session.toObject(),
+    qrUrl: `${process.env.CLIENT_URL || "http://localhost:5173"}/qr-checkin?token=${session.qrToken}`
+  });
+});
+
+app.get("/api/sessions", auth, requireRole("admin"), async (_req, res) => {
+  res.json(await Session.find().sort({ createdAt: -1 }).limit(100));
+});
+
+app.post("/api/sessions/:id/end", auth, requireRole("admin"), async (req, res) => {
+  const session = await Session.findByIdAndUpdate(req.params.id, { isActive: false }, { new: true });
+  if (!session) return res.status(404).json({ message: "Session not found" });
+  res.json(session);
+});
+
+app.post("/api/qr/verify-location", auth, requireRole("student"), async (req, res) => {
+  const { qrToken, lat, lng } = req.body;
+  if (!qrToken || !Number.isFinite(Number(lat)) || !Number.isFinite(Number(lng))) {
+    return res.status(400).json({ message: "QR token and GPS coordinates are required" });
+  }
+  const session = await Session.findOne({ qrToken, isActive: true, expiresAt: { $gt: new Date() } });
+  if (!session) return res.status(404).json({ message: "QR code is invalid or expired" });
+  const distanceMeters = haversineMeters(Number(lat), Number(lng),
+    Number(process.env.UNIV_LAT), Number(process.env.UNIV_LNG));
+  const isInCampus = distanceMeters <= Number(process.env.UNIV_RADIUS_METERS || 500);
+  if (!isInCampus) return res.status(403).json({ message: `You are outside the campus. Distance: ${Math.round(distanceMeters)} meters`, distanceMeters, isInCampus });
+  await QrCheckin.findOneAndUpdate(
+    { studentId: req.user._id, sessionId: session._id },
+    { $set: { qrToken, lat: Number(lat), lng: Number(lng), isInCampus, expiresAt: session.expiresAt, verifiedAt: new Date() } },
+    { upsert: true, new: true, runValidators: true }
+  );
+  res.json({ message: "Campus location verified", session, distanceMeters, isInCampus });
+});
+
+app.get("/api/students", auth, requireRole("admin"), async (_req, res) => {
+  res.json(await User.find({ role: "student", isActive: true }).select("-passwordHash").sort({ studentId: 1 }));
+});
+
+app.get("/api/students/:id/attendance", auth, async (req, res) => {
+  if (req.user.role === "student" && req.user._id.toString() !== req.params.id) {
+    return res.status(403).json({ message: "You can only view your own attendance" });
+  }
+  const records = await Attendance.find({ studentId: req.params.id }).populate("sessionId", "title className").sort({ createdAt: -1 });
+  res.json(records);
+});
+
+app.get("/api/attendance/my", auth, requireRole("student"), async (req, res) => {
+  const records = await Attendance.find({ studentId: req.user._id }).populate("sessionId", "title className").sort({ createdAt: -1 });
+  res.json(records);
+});
+
+app.put("/api/attendance/:sessionId/:studentId", auth, requireRole("admin"), async (req, res) => {
+  const { status, remarks = "", lat, lng, distanceMeters, isInCampus } = req.body;
+  if (!["Present", "Absent", "Leave"].includes(status)) return res.status(400).json({ message: "Invalid status" });
+  const session = await Session.findById(req.params.sessionId);
+  if (!session) return res.status(404).json({ message: "Session not found" });
+  const now = new Date();
+  const record = await Attendance.findOneAndUpdate(
+    { studentId: req.params.studentId, sessionId: req.params.sessionId },
+    {
+      $set: {
+        date: now.toLocaleDateString("en-CA"),
+        time: now.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
+        status, markedBy: "admin", remarks,
+        location: {
+          lat: Number(lat) || 0, lng: Number(lng) || 0,
+          distanceMeters: Number(distanceMeters) || 0,
+          isInCampus: Boolean(isInCampus)
+        }
+      }
+    },
+    { upsert: true, new: true, setDefaultsOnInsert: true, runValidators: true }
+  );
+  res.json(record);
+});
+
+app.post("/api/attendance/mark-remaining-absent/:sessionId", auth, requireRole("admin"), async (req, res) => {
+  const session = await Session.findById(req.params.sessionId);
+  if (!session) return res.status(404).json({ message: "Session not found" });
+  const students = await User.find({ role: "student", isActive: true }).select("_id");
+  const now = new Date();
+  let marked = 0;
+  for (const student of students) {
+    const result = await Attendance.updateOne(
+      { studentId: student._id, sessionId: session._id },
+      {
+        $setOnInsert: {
+          date: now.toLocaleDateString("en-CA"), time: now.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
+          status: "Absent", markedBy: "admin", remarks: ""
+        }
+      },
+      { upsert: true }
+    );
+    if (result.upsertedCount) marked++;
+  }
+  res.json({ marked });
+});
+
+app.get("/api/sessions/active", serviceAuth, async (_req, res) => {
+  const sessions = await Session.find({ isActive: true, expiresAt: { $gt: new Date() } }).sort({ createdAt: -1 });
+  res.json(sessions);
+});
+
+app.get("/api/students/faces", serviceAuth, async (_req, res) => {
+  const students = await User.find({ role: "student", isActive: true, faceImageUrl: { $ne: "" } })
+    .select("fullName studentId faceImageUrl faceEncoding");
+  res.json(students.map((student) => ({
+    studentId: student._id,
+    fullName: student.fullName,
+    rollNumber: student.studentId,
+    faceImageUrl: student.faceImageUrl
+  })));
+});
+
+app.get("/api/qr/checkins/active", serviceAuth, async (req, res) => {
+  if (!req.query.sessionId) return res.status(400).json({ message: "sessionId is required" });
+  const checkins = await QrCheckin.find({
+    sessionId: req.query.sessionId, isInCampus: true, expiresAt: { $gt: new Date() }
+  }).select("studentId lat lng verifiedAt expiresAt");
+  res.json(checkins);
+});
+
+app.post("/api/attendance/ai-mark", serviceAuth, attendanceUpload.single("snapshot"), async (req, res) => {
+  try {
+    const { studentId, sessionId, lat, lng, isInCampus, distanceMeters } = req.body;
+    if (!studentId || !sessionId || !req.file) return res.status(400).json({ message: "studentId, sessionId and snapshot are required" });
+    const checkin = await QrCheckin.findOne({
+      studentId, sessionId, isInCampus: true, expiresAt: { $gt: new Date() }
+    });
+    if (!checkin) return res.status(403).json({ message: "No valid campus QR check-in found" });
+    const existing = await Attendance.findOne({ studentId, sessionId });
+    if (existing?.status === "Leave") return res.status(409).json({ message: "Existing Leave status was not overwritten" });
+    if (existing?.status === "Present") return res.status(409).json({ message: "Attendance already marked Present" });
+    const now = new Date();
+    const record = await Attendance.create({
+      studentId, sessionId,
+      date: now.toLocaleDateString("en-CA"),
+      time: now.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
+      status: "Present", markedBy: "ai_system",
+      capturedImageUrl: `/uploads/attendance/${req.file.filename}`,
+      location: { lat: Number(lat), lng: Number(lng), distanceMeters: Number(distanceMeters), isInCampus: isInCampus === "true" }
+    });
+    res.status(201).json(record);
+  } catch (error) {
+    res.status(500).json({ message: error.message });
+  }
+});
+
+app.get("/api/health", (_req, res) => res.json({ ok: true }));
+
+async function start() {
+  const requiredKeys = ["MONGO_URL", "JWT_SECRET", "ADMIN_SECRET_CODE", "SERVICE_API_KEY"];
+  const missingKeys = requiredKeys.filter((key) => !process.env[key] || process.env[key].trim() === "");
+  if (missingKeys.length) {
+    throw new Error(`Missing required environment settings: ${missingKeys.join(", ")}`);
+  }
+  if (/127\.0\.0\.1|localhost/.test(process.env.MONGO_URL) || /<[^>]+>/.test(process.env.MONGO_URL)) {
+    throw new Error("MONGO_URL must use an Atlas connection URL, not a local or placeholder URL");
+  }
+  const mongoUrl = process.env.MONGO_URL;
+  await mongoose.connect(mongoUrl, { dbName: process.env.DB_NAME || "face_attendance_db" });
+  const port = Number(process.env.PORT) || 5000;
+  app.listen(port, () => console.log(`Attendance API listening on http://localhost:${port}`));
+}
+
+start().catch((error) => {
+  const safeMessage = String(error.message).replace(/(mongodb(?:\+srv)?:\/\/[^:/]+:)[^@]+@/gi, "$1***@");
+  if (/Missing required environment|MONGO_URL must use/i.test(safeMessage)) {
+    console.error(`Configuration error: ${safeMessage}`);
+  } else {
+    console.error("MongoDB connection failed:", safeMessage);
+  }
+  process.exit(1);
+});
