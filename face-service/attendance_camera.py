@@ -1,7 +1,10 @@
 import os
 import sys
 import time
+from io import BytesIO
 from datetime import datetime
+from urllib.parse import urljoin, urlsplit
+
 import cv2
 import face_recognition
 import requests
@@ -11,7 +14,7 @@ from pathlib import Path
 FACE_SERVICE_DIR = Path(__file__).resolve().parent
 load_dotenv(FACE_SERVICE_DIR / ".env")
 load_dotenv(FACE_SERVICE_DIR.parent / "backend" / ".env")
-BACKEND_URL = os.getenv("BACKEND_URL", "https://face-attendance-system-m51y.onrender.com")
+BACKEND_URL = os.getenv("BACKEND_URL", "https://face-attendence-system-m51y.onrender.com").rstrip("/")
 SERVICE_API_KEY = os.getenv("SERVICE_API_KEY", "")
 CAMERA_INDEX = int(os.getenv("CAMERA_INDEX", "0"))
 FACE_MATCH_TOLERANCE = float(os.getenv("FACE_MATCH_TOLERANCE", "0.6"))
@@ -31,21 +34,45 @@ def load_faces():
     students = service_get("/api/students/faces")
     for student in students:
         face_url = student.get("faceImageUrl")
-        if not face_url:
+        if not isinstance(face_url, str) or not face_url.strip():
+            print(f"Skipping {student.get('fullName', student.get('studentId'))}: faceImageUrl is missing.")
             continue
-        image_response = requests.get(BACKEND_URL + face_url, timeout=10)
-        if not image_response.ok:
+
+        image_url = urljoin(f"{BACKEND_URL}/", face_url.strip())
+        parsed_url = urlsplit(image_url)
+        if parsed_url.scheme not in ("http", "https"):
+            print(f"Skipping {student.get('fullName', student.get('studentId'))}: invalid face image URL.")
             continue
-        temp_path = f"_face_{student['studentId']}.jpg"
-        with open(temp_path, "wb") as output:
-            output.write(image_response.content)
-        image = face_recognition.load_image_file(temp_path)
-        encodings = face_recognition.face_encodings(image)
-        os.remove(temp_path)
+
+        if parsed_url.path.startswith("/uploads/") and parsed_url.netloc and parsed_url.netloc != urlsplit(BACKEND_URL).netloc:
+            image_url = urljoin(f"{BACKEND_URL}/", parsed_url.path)
+
+        name = student.get("fullName", student.get("studentId"))
+        try:
+            image_response = requests.get(image_url, timeout=15)
+            image_response.raise_for_status()
+            image = face_recognition.load_image_file(BytesIO(image_response.content))
+        except requests.RequestException as error:
+            print(f"Skipping {name}: unable to download face image ({error}).")
+            continue
+        except (OSError, ValueError) as error:
+            print(f"Skipping {name}: face image is not a readable image ({error}).")
+            continue
+
+        try:
+            locations = face_recognition.face_locations(image, model="hog")
+            encodings = face_recognition.face_encodings(image, known_face_locations=locations)
+        except (RuntimeError, ValueError) as error:
+            print(f"Skipping {name}: face encoding failed ({error}).")
+            continue
+
         if encodings:
             known_encodings.append(encodings[0])
             known_ids.append(student["studentId"])
-            known_names.append(student.get("fullName", student["studentId"]))
+            known_names.append(name)
+        else:
+            print(f"Skipping {name}: no detectable face in the uploaded image.")
+    print(f"Loaded face encodings for {len(known_encodings)} of {len(students)} student record(s).")
     return known_encodings, known_ids, known_names
 
 def get_active_session():

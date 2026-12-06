@@ -4,7 +4,11 @@ import axios from "axios";
 import { QRCodeSVG } from "qrcode.react";
 import BrandLogo from "./components/BrandLogo.jsx";
 
-const API_URL = import.meta.env.VITE_API_URL || "http://localhost:5000";
+const configuredApiUrl = import.meta.env.VITE_API_URL;
+const isLocalApiUrl = /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?\/?$/i.test(configuredApiUrl || "");
+const API_URL = import.meta.env.PROD && (!configuredApiUrl || isLocalApiUrl)
+  ? "https://face-attendence-system-m51y.onrender.com"
+  : configuredApiUrl || "http://localhost:5000";
 const assetUrl = (value) => {
   if (!value) return "";
   try {
@@ -20,6 +24,40 @@ api.interceptors.request.use((config) => {
   if (token) config.headers.Authorization = `Bearer ${token}`;
   return config;
 });
+
+function getLocationErrorMessage(error) {
+  if (error.response?.data?.message) return error.response.data.message;
+  if (error.code === 1) return "Location permission denied. Allow location access and try again.";
+  if (error.code === 2) return "Location is unavailable. Check your device location settings.";
+  if (error.code === 3) return "Location request timed out. Try again.";
+  return error.message || "Location verification failed";
+}
+
+async function verifySessionLocation(qrToken) {
+  if (!navigator.geolocation) throw new Error("Geolocation is unavailable in this browser.");
+  let position;
+  try {
+    position = await new Promise((resolve, reject) => {
+      navigator.geolocation.getCurrentPosition(resolve, reject, {
+        enableHighAccuracy: true,
+        timeout: 15000,
+        maximumAge: 0
+      });
+    });
+  } catch (error) {
+    throw new Error(getLocationErrorMessage(error));
+  }
+  try {
+    const { data } = await api.post("/api/qr/verify-location", {
+      qrToken,
+      lat: position.coords.latitude,
+      lng: position.coords.longitude
+    });
+    return data;
+  } catch (error) {
+    throw new Error(getLocationErrorMessage(error));
+  }
+}
 
 function useAuth() {
   const [user, setUser] = useState(() => JSON.parse(localStorage.getItem("user") || "null"));
@@ -224,6 +262,11 @@ function StudentAttendance({ user }) {
       return;
     }
     setJoining(true);
+    const locationCheck = verifySessionLocation(qrToken).then(
+      (data) => ({ data }),
+      (error) => ({ error })
+    );
+    let connectionMessage = "";
     try {
       const { data } = await api.post("/api/connections", { qrToken });
       setConnections((items) => {
@@ -235,9 +278,18 @@ function StudentAttendance({ user }) {
         return [{ ...existing, ...data, sessions }, ...items.filter((item) => key(item) !== connectionKey)];
       });
       setSelectedCourseId(data._id);
-      setScanMessage(`Connected to ${data.professorId.fullName} — ${data.courseName}.`);
+      connectionMessage = `Connected to ${data.professorId.fullName} — ${data.courseName}.`;
     } catch (err) {
       setScanError(err.response?.data?.message || "Unable to connect to this course");
+    }
+    try {
+      const locationResult = await locationCheck;
+      if (locationResult.error) throw locationResult.error;
+      const location = locationResult.data;
+      setScanMessage(`${connectionMessage ? `${connectionMessage} ` : ""}${location.message} (${Math.round(location.distanceMeters)} m from campus center).`);
+    } catch (err) {
+      setScanError((current) => [current, getLocationErrorMessage(err)].filter(Boolean).join(" "));
+      if (connectionMessage) setScanMessage(connectionMessage);
     } finally {
       setJoining(false);
     }
@@ -317,7 +369,7 @@ function StudentAttendance({ user }) {
             <section className="card scanner-card">
               <div><h2>Scan a Course QR</h2><p>Point your camera at a professor's active session QR code.</p></div>
               <video ref={videoRef} className="qr-scanner-video" autoPlay muted playsInline />
-              {joining && <p className="muted">Connecting to course...</p>}
+              {joining && <p className="muted">Connecting to course and verifying location...</p>}
               <button className="secondary" onClick={() => setScanning(false)}>Cancel scanning</button>
             </section>
           )}
@@ -391,6 +443,7 @@ function QRCheckin({ user }) {
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
+  const automaticCheckinToken = useRef("");
 
   useEffect(() => {
     if (!user) {
@@ -399,31 +452,26 @@ function QRCheckin({ user }) {
     }
   }, [user, token]);
 
-  if (!user) return <Navigate to={`/login?redirect=${encodeURIComponent(`/qr-checkin?token=${token || ""}`)}`} replace />;
-
-  function verify() {
+  const verify = useCallback(async () => {
     setLoading(true); setError(""); setMessage("");
-    if (!navigator.geolocation) {
-      setError("Geolocation is unavailable in this browser.");
+    try {
+      const data = await verifySessionLocation(token);
+      setMessage(`${data.message} (${Math.round(data.distanceMeters)} m from campus center)`);
+    } catch (err) {
+      setError(getLocationErrorMessage(err));
+    } finally {
       setLoading(false);
-      return;
     }
-    navigator.geolocation.getCurrentPosition(async (position) => {
-      try {
-        const { data } = await api.post("/api/qr/verify-location", {
-          qrToken: token, lat: position.coords.latitude, lng: position.coords.longitude
-        });
-        setMessage(`${data.message} (${Math.round(data.distanceMeters)} m from campus center)`);
-      } catch (err) {
-        setError(err.response?.data?.message || "Location verification failed");
-      } finally {
-        setLoading(false);
-      }
-    }, (geoError) => {
-      setLoading(false);
-      setError(geoError.code === 1 ? "Location permission denied." : geoError.code === 2 ? "Location unavailable." : "Location request timed out.");
-    }, { enableHighAccuracy: true, timeout: 10000 });
-  }
+  }, [token]);
+
+  useEffect(() => {
+    if (!user) return;
+    if (!token || automaticCheckinToken.current === token) return;
+    automaticCheckinToken.current = token;
+    verify();
+  }, [user, token, verify]);
+
+  if (!user) return <Navigate to={`/login?redirect=${encodeURIComponent(`/qr-checkin?token=${token || ""}`)}`} replace />;
 
   return (
     <section className="card narrow">
@@ -431,7 +479,7 @@ function QRCheckin({ user }) {
       {!token && <p className="error">Missing QR token.</p>}
       {error && <p className="error">{error}</p>}
       {message && <p className="notice">{message}</p>}
-      <button disabled={!token || loading} onClick={verify}>{loading ? "Verifying..." : "Verify My Campus Location"}</button>
+      <button disabled={!token || loading} onClick={verify}>{loading ? "Verifying..." : error ? "Try Location Check-in Again" : "Verify My Campus Location"}</button>
     </section>
   );
 }
