@@ -62,7 +62,7 @@ function faceDetectImage(imagePath) {
   if (process.env.SKIP_SERVER_FACE_DETECT === "true") {
     return { ok: true };
   }
-  const script = path.join(__dirname, "..", "face-service", "detect_face.py");
+  const script = path.join(__dirname, "..", "face-service");
   const python = process.env.PYTHON_EXECUTABLE || "python";
   const result = spawnSync(python, [script, imagePath], { encoding: "utf8", timeout: 15000 });
   const stderr = (result.stderr || "").trim();
