@@ -12,6 +12,7 @@ const { spawnSync } = require("child_process");
 const User = require("./models/User");
 const EnrollmentInvite = require("./models/EnrollmentInvite");
 const Session = require("./models/Session");
+const CourseConnection = require("./models/CourseConnection");
 const QrCheckin = require("./models/QrCheckin");
 const Attendance = require("./models/Attendance");
 const { auth, requireRole, serviceAuth } = require("./middleware/auth");
@@ -137,14 +138,48 @@ app.post("/api/sessions", auth, requireRole("admin"), async (req, res) => {
     qrToken: crypto.randomBytes(24).toString("hex"),
     expiresAt: new Date(Date.now() + validityMinutes * 60000)
   });
+  const qrParams = new URLSearchParams({
+    token: session.qrToken,
+    professor: req.user.fullName,
+    course: session.className || session.title,
+    session: session._id.toString()
+  });
   res.status(201).json({
     ...session.toObject(),
-    qrUrl: `${process.env.CLIENT_URL || "http://localhost:5173"}/qr-checkin?token=${session.qrToken}`
+    qrUrl: `${process.env.CLIENT_URL || "http://localhost:5173"}/qr-checkin?${qrParams.toString()}`
   });
 });
 
 app.get("/api/sessions", auth, requireRole("admin"), async (_req, res) => {
   res.json(await Session.find().sort({ createdAt: -1 }).limit(100));
+});
+
+app.post("/api/connections", auth, requireRole("student"), async (req, res) => {
+  const qrToken = String(req.body.qrToken || "").trim();
+  if (!qrToken) return res.status(400).json({ message: "A session QR token is required" });
+  const session = await Session.findOne({ qrToken, isActive: true, expiresAt: { $gt: new Date() } });
+  if (!session) return res.status(404).json({ message: "QR code is invalid or expired" });
+  const courseName = session.className || session.title;
+  const connection = await CourseConnection.findOneAndUpdate(
+    { studentId: req.user._id, professorId: session.createdBy, courseName },
+    { $set: { sessionId: session._id } },
+    { upsert: true, new: true, setDefaultsOnInsert: true, runValidators: true }
+  ).populate("professorId", "fullName email");
+  res.json({ ...connection.toObject(), joinedSession: session });
+});
+
+app.get("/api/connections/my", auth, requireRole("student"), async (req, res) => {
+  const connections = await CourseConnection.find({ studentId: req.user._id })
+    .populate("professorId", "fullName email")
+    .sort({ connectedAt: -1 });
+  const results = await Promise.all(connections.map(async (connection) => ({
+    ...connection.toObject(),
+    sessions: await Session.find({
+      createdBy: connection.professorId._id,
+      $or: [{ className: connection.courseName }, { title: connection.courseName }]
+    }).select("title className createdAt expiresAt isActive").sort({ createdAt: -1 }).limit(50)
+  })));
+  res.json(results);
 });
 
 app.post("/api/sessions/:id/end", auth, requireRole("admin"), async (req, res) => {
@@ -185,7 +220,9 @@ app.get("/api/students/:id/attendance", auth, async (req, res) => {
 });
 
 app.get("/api/attendance/my", auth, requireRole("student"), async (req, res) => {
-  const records = await Attendance.find({ studentId: req.user._id }).populate("sessionId", "title className").sort({ createdAt: -1 });
+  const records = await Attendance.find({ studentId: req.user._id })
+    .populate({ path: "sessionId", select: "title className createdBy", populate: { path: "createdBy", select: "fullName" } })
+    .sort({ createdAt: -1 });
   res.json(records);
 });
 

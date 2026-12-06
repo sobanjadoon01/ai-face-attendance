@@ -73,10 +73,10 @@ Before running the camera, create a class session in the Admin portal and ensure
 1. Register the first Admin account using the secret code from `backend/.env`.
 2. In the Admin portal, generate an Enrollment QR and open it on a student device.
 3. Register a student with a clear front-facing photo.
-4. Generate a class Attendance QR with a validity duration.
-5. Scan/open the QR while logged in as the student.
-6. Allow browser GPS. Use HTTPS or `localhost`; remote/mobile GPS testing usually requires HTTPS.
+4. Generate a class Attendance QR with a validity duration. The QR identifies the professor and course session.
+5. In the Student Dashboard, use **Scan Course QR** to connect to that professor/course; it appears in the connected-courses sidebar.
+6. To verify campus location, open the same QR link while logged in as the student and allow browser GPS. Use HTTPS or `localhost`; remote/mobile GPS testing usually requires HTTPS.
 7. Start `attendance_camera.py`. A matched student with a valid check-in will be marked Present.
-8. Verify records in the Student or Admin portal and in MongoDB Compass.
+8. Review course-specific sessions and attendance from the Student Dashboard; the student's uploaded face photo appears under Personal Details.
 
 Uploaded images are available under `http://localhost:5000/uploads/faces/...` and `http://localhost:5000/uploads/attendance/...`.

@@ -1,10 +1,18 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { BrowserRouter, Link, Navigate, Route, Routes, useLocation, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import axios from "axios";
 import { QRCodeSVG } from "qrcode.react";
 import BrandLogo from "./components/BrandLogo.jsx";
 
 const API_URL = import.meta.env.VITE_API_URL || "http://localhost:5000";
+const assetUrl = (value) => {
+  if (!value) return "";
+  try {
+    return new URL(value, `${API_URL.replace(/\/+$/, "")}/`).href;
+  } catch {
+    return "";
+  }
+};
 
 const api = axios.create({ baseURL: API_URL });
 api.interceptors.request.use((config) => {
@@ -180,32 +188,194 @@ function Protected({ user, role, children }) {
 
 function StudentAttendance({ user }) {
   const [records, setRecords] = useState([]);
+  const [connections, setConnections] = useState([]);
+  const [selectedCourseId, setSelectedCourseId] = useState("");
   const [error, setError] = useState("");
+  const [scanError, setScanError] = useState("");
+  const [scanMessage, setScanMessage] = useState("");
   const [loading, setLoading] = useState(true);
+  const [scanning, setScanning] = useState(false);
+  const [joining, setJoining] = useState(false);
+  const [profileImageError, setProfileImageError] = useState(false);
+  const videoRef = useRef(null);
+  const joinQrRef = useRef(null);
+
   useEffect(() => {
-    api.get("/api/attendance/my")
-      .then(({ data }) => setRecords(data))
+    Promise.all([api.get("/api/attendance/my"), api.get("/api/connections/my")])
+      .then(([attendance, courses]) => {
+        setRecords(attendance.data);
+        setConnections(courses.data);
+      })
       .catch((err) => setError(err.response?.data?.message || "Unable to load attendance"))
       .finally(() => setLoading(false));
   }, [user]);
+
+  const joinWithQr = useCallback(async (value) => {
+    setScanError("");
+    setScanMessage("");
+    let qrToken = value.trim();
+    try {
+      qrToken = new URL(qrToken).searchParams.get("token") || "";
+    } catch {
+      // The scanner may return a raw token instead of a URL.
+    }
+    if (!qrToken) {
+      setScanError("This QR code does not contain a session token.");
+      return;
+    }
+    setJoining(true);
+    try {
+      const { data } = await api.post("/api/connections", { qrToken });
+      setConnections((items) => {
+        const key = (item) => `${item.professorId?._id || item.professorId}:${item.courseName}`;
+        const connectionKey = key(data);
+        const existing = items.find((item) => key(item) === connectionKey);
+        const sessions = [data.joinedSession, ...(existing?.sessions || [])]
+          .filter((session, index, list) => list.findIndex((entry) => entry._id === session._id) === index);
+        return [{ ...existing, ...data, sessions }, ...items.filter((item) => key(item) !== connectionKey)];
+      });
+      setSelectedCourseId(data._id);
+      setScanMessage(`Connected to ${data.professorId.fullName} — ${data.courseName}.`);
+    } catch (err) {
+      setScanError(err.response?.data?.message || "Unable to connect to this course");
+    } finally {
+      setJoining(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    joinQrRef.current = joinWithQr;
+  }, [joinWithQr]);
+
+  useEffect(() => {
+    if (!scanning || !videoRef.current) return undefined;
+    let active = true;
+    let controls;
+    async function startScanner() {
+      try {
+        const { BrowserMultiFormatReader } = await import("@zxing/browser");
+        if (!active) return;
+        const reader = new BrowserMultiFormatReader();
+        controls = await reader.decodeFromVideoDevice(undefined, videoRef.current, (result, _error, scannerControls) => {
+          controls = scannerControls || controls;
+          if (!active || !result) return;
+          active = false;
+          controls?.stop();
+          setScanning(false);
+          joinQrRef.current?.(result.getText());
+        });
+        if (!active) controls.stop();
+      } catch (scanFailure) {
+        if (!active) return;
+        setScanning(false);
+        setScanError(scanFailure.message || "Unable to start the camera. Check camera permissions and try again.");
+      }
+    }
+    startScanner();
+    return () => {
+      active = false;
+      controls?.stop();
+    };
+  }, [scanning]);
+
+  const selectedCourse = connections.find((connection) => connection._id === selectedCourseId);
+  const visibleRecords = selectedCourse
+    ? records.filter((record) => {
+      const session = record.sessionId;
+      const sessionProfessorId = session?.createdBy?._id || session?.createdBy;
+      return String(sessionProfessorId) === String(selectedCourse.professorId?._id || selectedCourse.professorId)
+        && (session?.className || session?.title) === selectedCourse.courseName;
+    })
+    : records;
+  const profileImage = assetUrl(user.faceImageUrl);
+  const initials = user.fullName.split(/\s+/).filter(Boolean).slice(0, 2).map((part) => part[0]).join("").toUpperCase();
+
   return (
     <section>
       <div className="page-heading">
-        <div><p className="eyebrow">STUDENT DASHBOARD</p><h1>My Attendance</h1><p>Review your attendance and class check-ins.</p></div>
+        <div><p className="eyebrow">STUDENT DASHBOARD</p><h1>My Attendance</h1><p>Review your courses, attendance and class check-ins.</p></div>
+        <button onClick={() => { setScanError(""); setScanMessage(""); setScanning((value) => !value); }}>
+          {scanning ? "Stop QR Scanner" : "Scan Course QR"}
+        </button>
       </div>
       {error && <p className="error">{error}</p>}
-      <div className="table-wrap">
-        <table><thead><tr><th>Date</th><th>Time</th><th>Class</th><th>Status</th><th>Location</th><th>Snapshot</th></tr></thead>
-          <tbody>{loading ? <tr><td colSpan="6" className="table-message">Loading...</td></tr> : records.map((record) => (
-            <tr key={record._id}>
-              <td>{record.date}</td><td>{record.time}</td>
-              <td>{record.sessionId?.title || record.sessionId?.className || "-"}</td>
-              <td><AttendanceStatus status={record.status} /></td>
-              <td>{record.location?.isInCampus ? "In campus" : "Not recorded"}{record.location?.distanceMeters != null && ` (${Math.round(record.location.distanceMeters)} m)`}</td>
-              <td>{record.capturedImageUrl ? <a href={API_URL + record.capturedImageUrl} target="_blank" rel="noreferrer"><img className="thumb" src={API_URL + record.capturedImageUrl} alt="Attendance snapshot" /></a> : "-"}</td>
-            </tr>
-          ))}{!loading && !records.length && !error && <tr><td colSpan="6" className="table-message">Abhi koi record nahi hai.</td></tr>}</tbody>
-        </table>
+      <div className="student-dashboard">
+        <aside className="card student-sidebar">
+          <h2>Connected Courses</h2>
+          <button className={`course-link ${!selectedCourseId ? "selected" : ""}`} onClick={() => setSelectedCourseId("")}>
+            <span>All attendance</span><span className="course-count">{records.length}</span>
+          </button>
+          {connections.map((connection) => (
+            <button className={`course-link ${selectedCourseId === connection._id ? "selected" : ""}`} key={connection._id} onClick={() => setSelectedCourseId(connection._id)}>
+              <span><strong>{connection.professorId?.fullName || "Professor"}</strong><small>{connection.courseName}</small></span>
+            </button>
+          ))}
+          {!loading && !connections.length && <p className="muted">Scan a professor's active course QR to connect.</p>}
+        </aside>
+        <div className="student-content">
+          {scanning && (
+            <section className="card scanner-card">
+              <div><h2>Scan a Course QR</h2><p>Point your camera at a professor's active session QR code.</p></div>
+              <video ref={videoRef} className="qr-scanner-video" autoPlay muted playsInline />
+              {joining && <p className="muted">Connecting to course...</p>}
+              <button className="secondary" onClick={() => setScanning(false)}>Cancel scanning</button>
+            </section>
+          )}
+          {scanError && <p className="error">{scanError}</p>}
+          {scanMessage && <p className="notice">{scanMessage}</p>}
+
+          <section className="card personal-details">
+            <div className="profile-image">
+              {profileImage && !profileImageError
+                ? <img src={profileImage} alt={`${user.fullName}'s profile`} onError={() => setProfileImageError(true)} />
+                : <span aria-label="Profile image unavailable">{initials || "S"}</span>}
+            </div>
+            <div className="profile-information">
+              <p className="eyebrow">PERSONAL DETAILS</p>
+              <h2>{user.fullName}</h2>
+              <div className="profile-fields">
+                <p><strong>Student ID</strong>{user.studentId || "—"}</p>
+                <p><strong>Email</strong>{user.email || "—"}</p>
+                <p><strong>Department / Field</strong>{user.department || user.field || "—"}</p>
+                <p><strong>Semester</strong>{user.semester || "—"}</p>
+              </div>
+            </div>
+          </section>
+
+          {selectedCourse && (
+            <section className="card course-details">
+              <p className="eyebrow">CONNECTED COURSE</p>
+              <h2>{selectedCourse.courseName}</h2>
+              <p>Professor: <strong>{selectedCourse.professorId?.fullName || "Professor"}</strong></p>
+              <h3>Course Sessions</h3>
+              {selectedCourse.sessions?.length
+                ? <ul className="course-sessions">{selectedCourse.sessions.map((session) => (
+                  <li key={session._id}>
+                    <span>{session.title || session.className}</span>
+                    <small>{new Date(session.createdAt).toLocaleString()} · {session.isActive && new Date(session.expiresAt) > new Date() ? "Live" : "Ended"}</small>
+                  </li>
+                ))}</ul>
+                : <p className="muted">No sessions are listed for this course yet.</p>}
+            </section>
+          )}
+
+          <section className="card attendance-card">
+            <div className="section-heading"><h2>{selectedCourse ? `${selectedCourse.courseName} Attendance` : "Attendance History"}</h2></div>
+            <div className="table-wrap">
+              <table><thead><tr><th>Date</th><th>Time</th><th>Class</th><th>Status</th><th>Location</th><th>Snapshot</th></tr></thead>
+                <tbody>{loading ? <tr><td colSpan="6" className="table-message">Loading...</td></tr> : visibleRecords.map((record) => (
+                  <tr key={record._id}>
+                    <td>{record.date}</td><td>{record.time}</td>
+                    <td>{record.sessionId?.title || record.sessionId?.className || "-"}</td>
+                    <td><AttendanceStatus status={record.status} /></td>
+                    <td>{record.location?.isInCampus ? "In campus" : "Not recorded"}{record.location?.distanceMeters != null && ` (${Math.round(record.location.distanceMeters)} m)`}</td>
+                    <td>{record.capturedImageUrl ? <a href={API_URL + record.capturedImageUrl} target="_blank" rel="noreferrer"><img className="thumb" src={API_URL + record.capturedImageUrl} alt="Attendance snapshot" /></a> : "-"}</td>
+                  </tr>
+                ))}{!loading && !visibleRecords.length && !error && <tr><td colSpan="6" className="table-message">{selectedCourse ? "No attendance has been recorded for this course yet." : "Abhi koi record nahi hai."}</td></tr>}</tbody>
+              </table>
+            </div>
+          </section>
+        </div>
       </div>
     </section>
   );
@@ -266,7 +436,7 @@ function QRCheckin({ user }) {
   );
 }
 
-function AdminPortal() {
+function AdminPortal({ user }) {
   const [students, setStudents] = useState(null);
   const [selected, setSelected] = useState(null);
   const [history, setHistory] = useState([]);
@@ -384,7 +554,9 @@ function AdminPortal() {
           </form>
           {qr && <div className="qr-box">
             <p className="qr-session-title">{qr.title}</p>
+            <p className="qr-session-professor">Professor: {user.fullName}</p>
             <div className="qr-code-card"><QRCodeSVG value={qr.qrUrl} size={180} /></div>
+            <p className="muted">Students can scan this active QR from their dashboard to connect to this course.</p>
             <p className="qr-countdown-label">Time remaining</p>
             <p className="qr-countdown">{remaining || "00:00"}</p>
             <p className="muted">Expires: {new Date(qr.expiresAt).toLocaleString()}</p>
@@ -434,7 +606,7 @@ function App() {
         <Route path="/login" element={<Login auth={auth} />} />
         <Route path="/register" element={<Register />} />
         <Route path="/student" element={<Protected user={auth.user} role="student"><StudentAttendance user={auth.user} /></Protected>} />
-        <Route path="/admin" element={<Protected user={auth.user} role="admin"><AdminPortal /></Protected>} />
+        <Route path="/admin" element={<Protected user={auth.user} role="admin"><AdminPortal user={auth.user} /></Protected>} />
         <Route path="/qr-checkin" element={<QRCheckin user={auth.user} />} />
       </Routes>
     </Layout>
