@@ -2,17 +2,22 @@ import os
 import sys
 import time
 from datetime import datetime
-
 import cv2
 import face_recognition
 import requests
 from dotenv import load_dotenv
+from pathlib import Path
 
-load_dotenv("../backend/.env")
-BACKEND_URL = os.getenv("BACKEND_URL", "http://localhost:5000")
+FACE_SERVICE_DIR = Path(__file__).resolve().parent
+load_dotenv(FACE_SERVICE_DIR / ".env")
+load_dotenv(FACE_SERVICE_DIR.parent / "backend" / ".env")
+BACKEND_URL = os.getenv("BACKEND_URL", "https://face-attendance-system-m51y.onrender.com")
 SERVICE_API_KEY = os.getenv("SERVICE_API_KEY", "")
 CAMERA_INDEX = int(os.getenv("CAMERA_INDEX", "0"))
 FACE_MATCH_TOLERANCE = float(os.getenv("FACE_MATCH_TOLERANCE", "0.6"))
+
+
+
 
 def service_get(path):
     response = requests.get(BACKEND_URL + path, headers={"x-service-key": SERVICE_API_KEY}, timeout=10)
