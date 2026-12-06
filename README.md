@@ -68,6 +68,16 @@ python attendance_camera.py
 
 Before running the camera, create a class session in the Admin portal and ensure at least one student has checked in and is within the campus geofence.
 
+## Render uploaded-image persistence
+
+Render's default service filesystem is temporary. To keep uploaded face photos and attendance snapshots across restarts and deploys:
+
+1. Attach a persistent disk to the backend web service with mount path `/var/data`.
+2. Set the service environment variable `UPLOADS_DIR=/var/data/uploads`.
+3. Redeploy the backend. The existing `/uploads/faces/...` and `/uploads/attendance/...` URLs remain unchanged.
+
+Persistent disks are available to one service instance and prevent scaling that service to multiple instances. If existing image files have already disappeared, students need to upload those photos again; MongoDB stores their paths, not the image contents.
+
 ## Testing
 
 1. Register the first Admin account using the secret code from `backend/.env`.

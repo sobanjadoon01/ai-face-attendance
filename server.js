@@ -28,19 +28,22 @@ const app = express();
 app.use(cors({ origin: clientUrl, credentials: true }));
 app.use(express.json({ limit: "2mb" }));
 
-fs.mkdirSync(path.join(__dirname, "uploads", "faces"), { recursive: true });
-fs.mkdirSync(path.join(__dirname, "uploads", "attendance"), { recursive: true });
-app.use("/uploads", express.static(path.join(__dirname, "uploads")));
+const uploadsDir = process.env.UPLOADS_DIR ? path.resolve(process.env.UPLOADS_DIR) : path.join(__dirname, "uploads");
+const facesDir = path.join(uploadsDir, "faces");
+const attendanceDir = path.join(uploadsDir, "attendance");
+fs.mkdirSync(facesDir, { recursive: true });
+fs.mkdirSync(attendanceDir, { recursive: true });
+app.use("/uploads", express.static(uploadsDir));
 
 const faceStorage = multer.diskStorage({
-  destination: path.join(__dirname, "uploads", "faces"),
+  destination: facesDir,
   filename: (_req, file, cb) => {
     const safeType = (file.mimetype || "").split("/")[1]?.replace(/[^a-z0-9]/gi, "") || "jpg";
     cb(null, `${Date.now()}-${crypto.randomBytes(6).toString("hex")}.${safeType}`);
   }
 });
 const attendanceStorage = multer.diskStorage({
-  destination: path.join(__dirname, "uploads", "attendance"),
+  destination: attendanceDir,
   filename: (_req, file, cb) => {
     const ext = (file.originalname.match(/\.[a-z0-9]+$/i) || [".jpg"])[0];
     cb(null, `${Date.now()}-${crypto.randomBytes(8).toString("hex")}${ext}`);

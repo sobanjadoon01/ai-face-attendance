@@ -12,8 +12,8 @@ from dotenv import load_dotenv
 from pathlib import Path
 
 FACE_SERVICE_DIR = Path(__file__).resolve().parent
-load_dotenv(FACE_SERVICE_DIR / ".env")
-load_dotenv(FACE_SERVICE_DIR.parent / "backend" / ".env")
+load_dotenv(FACE_SERVICE_DIR.parent / "backend" / ".env", override=True)
+load_dotenv(FACE_SERVICE_DIR / ".env", override=True)
 BACKEND_URL = os.getenv("BACKEND_URL", "https://face-attendence-system-m51y.onrender.com").rstrip("/")
 SERVICE_API_KEY = os.getenv("SERVICE_API_KEY", "")
 CAMERA_INDEX = int(os.getenv("CAMERA_INDEX", "0"))
@@ -82,6 +82,7 @@ def get_active_session():
     return sessions[0]
 
 def main():
+    print(f"Using backend: {BACKEND_URL}")
     session = get_active_session()
     if not session:
         print("No active class session. Start a session from the Admin portal.")
