@@ -18,8 +18,14 @@ const Attendance = require("./models/Attendance");
 const { auth, requireRole, serviceAuth } = require("./middleware/auth");
 const { haversineMeters } = require("./utils/geo");
 
+const configuredClientUrl = process.env.CLIENT_URL;
+const isProduction = process.env.NODE_ENV === "production" || process.env.RENDER === "true";
+const clientUrl = isProduction && (!configuredClientUrl || /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?\/?$/i.test(configuredClientUrl))
+  ? "https://aceattendencesystem.vercel.app"
+  : configuredClientUrl || "http://localhost:5173";
+
 const app = express();
-app.use(cors({ origin: process.env.CLIENT_URL || "http://localhost:5173", credentials: true }));
+app.use(cors({ origin: clientUrl, credentials: true }));
 app.use(express.json({ limit: "2mb" }));
 app.use("/uploads", express.static(path.join(__dirname, "uploads")));
 
@@ -125,7 +131,7 @@ app.post("/api/invites", auth, requireRole("admin"), async (req, res) => {
   res.status(201).json({
     inviteToken: invite.inviteToken,
     expiresAt: invite.expiresAt,
-    url: `${process.env.CLIENT_URL || "http://localhost:5173"}/register?invite=${invite.inviteToken}`
+    url: `${clientUrl}/register?invite=${invite.inviteToken}`
   });
 });
 
@@ -146,7 +152,7 @@ app.post("/api/sessions", auth, requireRole("admin"), async (req, res) => {
   });
   res.status(201).json({
     ...session.toObject(),
-    qrUrl: `${process.env.CLIENT_URL || "http://localhost:5173"}/qr-checkin?${qrParams.toString()}`
+    qrUrl: `${clientUrl}/qr-checkin?${qrParams.toString()}`
   });
 });
 
