@@ -18,6 +18,7 @@ const QrCheckin = require("./models/QrCheckin");
 const Attendance = require("./models/Attendance");
 const { auth, requireRole, serviceAuth } = require("./middleware/auth");
 const { haversineMeters } = require("./utils/geo");
+const { serveFaceImage, storeFaceImage } = require("./utils/faceImages");
 
 const configuredClientUrl = process.env.CLIENT_URL;
 const isProduction = process.env.NODE_ENV === "production" || process.env.RENDER === "true";
@@ -28,11 +29,15 @@ const clientUrl = isProduction && (!configuredClientUrl || /^https?:\/\/(localho
 const app = express();
 app.use(cors({ origin: clientUrl, credentials: true }));
 app.use(express.json({ limit: "2mb" }));
+
 const uploadsDir = process.env.UPLOADS_DIR ? path.resolve(process.env.UPLOADS_DIR) : path.join(__dirname, "uploads");
 const facesDir = path.join(uploadsDir, "faces");
 const attendanceDir = path.join(uploadsDir, "attendance");
 fs.mkdirSync(facesDir, { recursive: true });
 fs.mkdirSync(attendanceDir, { recursive: true });
+app.get("/uploads/faces/:filename", (req, res, next) => {
+  serveFaceImage(mongoose, req.params.filename, res, next);
+});
 app.use("/uploads", express.static(uploadsDir));
 
 const faceStorage = multer.diskStorage({
@@ -98,13 +103,25 @@ app.post("/api/auth/register", faceUpload.single("faceImage"), async (req, res) 
       if (!detected.ok) return res.status(400).json({ message: detected.message });
     }
     if (!fullName || !email || !password) return res.status(400).json({ message: "Full name, email and password are required" });
-    if (await User.findOne({ email: email.toLowerCase() })) return res.status(409).json({ message: "Email is already registered" });
+    const existingUser = await User.findOne({ email: email.toLowerCase() });
+    if (existingUser) {
+      const canReplaceFaceImage = role === "student"
+        && existingUser.role === "student"
+        && existingUser.studentId === studentId
+        && req.file
+        && await bcrypt.compare(password, existingUser.passwordHash);
+      if (!canReplaceFaceImage) return res.status(409).json({ message: "Email is already registered" });
+      existingUser.faceImageUrl = await storeFaceImage(mongoose, req.file);
+      await existingUser.save();
+      return res.status(200).json({ token: signToken(existingUser), user: publicUser(existingUser) });
+    }
     if (role === "student" && await User.findOne({ studentId })) return res.status(409).json({ message: "Student ID is already registered" });
+    const faceImageUrl = req.file ? await storeFaceImage(mongoose, req.file) : "";
     const user = await User.create({
       fullName, studentId: role === "student" ? studentId : undefined,
       department: department || field || "", field: field || department || "", semester,
       email, phone, passwordHash: await bcrypt.hash(password, 12),
-      role, faceImageUrl: req.file ? `/uploads/faces/${req.file.filename}` : ""
+      role, faceImageUrl
     });
     res.status(201).json({ token: signToken(user), user: publicUser(user) });
   } catch (error) {
