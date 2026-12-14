@@ -72,19 +72,19 @@ Before running the camera, create a class session in the Admin portal and ensure
 
 The backend stores uploaded face-photo bytes in MongoDB GridFS, using the existing MongoDB connection. It keeps the existing `faceImageUrl` field and `/uploads/faces/...` URL shape, so no Render disk, new environment variable, schema change, or frontend change is needed. The files count toward the storage quota of your MongoDB plan.
 
-Existing face photos that already return 404 were lost from Render's temporary filesystem and cannot be recovered from their database paths. To restore one without deleting the student or changing attendance history, open `/register` directly (without an expired invite), complete the required form using the same student ID, email, and account password, and upload a replacement face photo. The existing registration endpoint replaces the photo only when the student ID and password match.
+Existing face photos that already return 404 were lost from Render's temporary filesystem and cannot be recovered from their database paths. To restore one without deleting the student or changing attendance history, open `/register` directly, complete the form using the same student ID, email, and account password, and upload a replacement face photo. The endpoint replaces the photo only when the student ID and password match; it does not create an account without a valid professor enrollment QR.
 
 Attendance snapshots under `/uploads/attendance/...` still use the existing local upload storage and may be lost when Render restarts. This change only makes face photos persistent.
 
 ## Testing
 
-1. Register the first Admin account using the secret code from `backend/.env`.
-2. In the Admin portal, generate an Enrollment QR and open it on a student device.
-3. Register a student with a clear front-facing photo.
+1. Provision the first Admin account once by calling `/api/auth/register` with `role: "admin"` and the secret code from `backend/.env`. This bootstrap is disabled after an active Admin exists; subsequent account creation is invite-only.
+2. In the Admin portal, create a class session, choose it under **Enrollment QR**, then generate the student enrollment QR.
+3. Open that enrollment QR on a student device and register with a clear front-facing photo. The student is automatically joined to the selected professor/course.
 4. Generate a class Attendance QR with a validity duration. The QR identifies the professor and course session.
-5. In the Student Dashboard, use **Scan Course QR** to connect to that professor/course; it appears in the connected-courses sidebar.
-6. To verify campus location, open the same QR link while logged in as the student and allow browser GPS. Use HTTPS or `localhost`; remote/mobile GPS testing usually requires HTTPS.
-7. Start `attendance_camera.py`. A matched student with a valid check-in will be marked Present.
+5. In the Student Dashboard, use **Scan to Join Course** to add another professor/course; it appears in the joined-professors sidebar. Attendance and sessions are fetched for the selected membership.
+6. To verify campus location, scan a professor's active course QR while logged in as the student and allow browser GPS. Use HTTPS or `localhost`; remote/mobile GPS testing usually requires HTTPS.
+7. Start `attendance_camera.py`. A matched student must be enrolled in the session's course and have a valid campus check-in to be marked Present.
 8. Review course-specific sessions and attendance from the Student Dashboard; the student's uploaded face photo appears under Personal Details.
 
 Uploaded images are available under `http://localhost:5000/uploads/faces/...` and `http://localhost:5000/uploads/attendance/...`.

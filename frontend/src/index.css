@@ -127,6 +127,38 @@ button:disabled { opacity: .58; cursor: not-allowed; }
 }
 .error { border-color: #fecaca; background: #fff1f2; color: #b42318; }
 .notice { border-color: #bbf7d0; background: #ecfdf3; color: #166534; }
+.error-toast {
+  position: fixed;
+  top: 20px;
+  right: 20px;
+  z-index: 1000;
+  display: flex;
+  align-items: flex-start;
+  gap: 14px;
+  width: min(460px, calc(100vw - 40px));
+  box-sizing: border-box;
+  padding: 14px 16px;
+  border: 1px solid #fecaca;
+  border-radius: 12px;
+  background: #fff1f2;
+  box-shadow: 0 12px 30px rgba(32, 40, 65, .18);
+  color: #b42318;
+  font-size: 14px;
+  line-height: 1.45;
+}
+.error-toast button {
+  min-height: 30px;
+  flex: 0 0 auto;
+  padding: 0 10px;
+  border-color: #fecaca;
+  background: #fff;
+  color: #8f1d17;
+  font-size: 12px;
+}
+.error-toast button:hover:not(:disabled) { background: #ffe4e6; }
+@media (max-width: 600px) {
+  .error-toast { top: 12px; right: 12px; width: calc(100vw - 24px); }
+}
 .muted { color: var(--muted); font-size: 13px; }
 
 .table-wrap {

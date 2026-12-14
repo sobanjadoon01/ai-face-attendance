@@ -36,6 +36,49 @@ function hasValidTokenExpiry(token) {
   return expiry !== null && expiry > Date.now();
 }
 
+function getFriendlyErrorMessage(error, fallback = "Something went wrong. Please try again.") {
+  const status = error.response?.status;
+  const message = error.response?.data?.message;
+
+  if (status === 403 && /outside the campus/i.test(message || "")) {
+    return "You are out of the university campus. Check in while you are on campus.";
+  }
+  if (status === 403 && /invalid admin secret code/i.test(message || "")) {
+    return "Admin secret code is incorrect.";
+  }
+  if (status === 403 && /professor enrollment qr/i.test(message || "")) {
+    return "A valid professor enrollment QR is required to create a student account.";
+  }
+  if (status === 403 && /join this professor's course|student is not enrolled/i.test(message || "")) {
+    return "Join this professor's course before checking in.";
+  }
+  if (status === 400 && /enrollment invite is invalid or expired/i.test(message || "")) {
+    return "This enrollment QR is invalid or expired. Ask your professor for a new one.";
+  }
+  if (/qr code is invalid or expired/i.test(message || "")) {
+    return "This QR code is invalid or expired. Ask your professor for an active QR code.";
+  }
+  if (status === 401 && /invalid email or password/i.test(message || "")) {
+    return "Email or password is incorrect.";
+  }
+  if (status === 409 && /attendance already marked present/i.test(message || "")) {
+    return "Attendance has already been recorded for this session.";
+  }
+  if (!error.response) {
+    if (error.isAxiosError || error.request) {
+      return "Unable to connect to the server. Check your internet connection and try again.";
+    }
+    return error.message || fallback;
+  }
+  if (status === 401) return "Your session has expired. Please sign in again.";
+  if (status === 403) return "You are not allowed to complete this request.";
+  if (status >= 500) return fallback;
+  if (typeof message === "string" && message.trim() && !/request failed with status code|internal server error|mongodb|mongoose|cast to objectid|e11000/i.test(message)) {
+    return message;
+  }
+  return fallback;
+}
+
 function isAuthEntryRequest(url) {
   return /\/api\/auth\/(?:login|register)(?:\?|$)/.test(url || "");
 }
@@ -67,11 +110,26 @@ api.interceptors.response.use((response) => response, (error) => {
 });
 
 function getLocationErrorMessage(error) {
-  if (error.response?.data?.message) return error.response.data.message;
   if (error.code === 1) return "Location permission denied. Allow location access and try again.";
   if (error.code === 2) return "Location is unavailable. Check your device location settings.";
   if (error.code === 3) return "Location request timed out. Try again.";
-  return error.message || "Location verification failed";
+  return getFriendlyErrorMessage(error, "Location verification failed. Please try again.");
+}
+
+function ErrorPopup({ message, onClose }) {
+  useEffect(() => {
+    if (!message) return undefined;
+    const timer = window.setTimeout(onClose, 7000);
+    return () => window.clearTimeout(timer);
+  }, [message, onClose]);
+
+  if (!message) return null;
+  return (
+    <div className="error-toast" role="alert">
+      <span>{message}</span>
+      <button type="button" onClick={onClose} aria-label="Dismiss error">Dismiss</button>
+    </div>
+  );
 }
 
 async function verifySessionLocation(qrToken) {
@@ -104,39 +162,47 @@ function useAuth() {
   const navigate = useNavigate();
   const [user, setUser] = useState(null);
   const [loading, setLoading] = useState(() => Boolean(localStorage.getItem("token")));
+  const [error, setError] = useState("");
 
   const saveAuth = useCallback((data) => {
     localStorage.setItem("token", data.token);
-    localStorage.setItem("user", JSON.stringify(data.user));
     setUser(data.user);
+    setError("");
     setLoading(false);
   }, []);
 
-  const logout = useCallback(() => {
+  const logout = useCallback((message = "") => {
     localStorage.removeItem("token");
     localStorage.removeItem("user");
     setUser(null);
+    setError(message);
     setLoading(false);
     if (window.location.pathname !== "/login") navigate("/login", { replace: true });
   }, [navigate]);
 
+  const clearError = useCallback(() => setError(""), []);
+
   useEffect(() => {
-    window.addEventListener(AUTH_INVALID_EVENT, logout);
-    return () => window.removeEventListener(AUTH_INVALID_EVENT, logout);
+    const handleAuthInvalid = () => logout("Your session has expired or is no longer authorized. Please sign in again.");
+    window.addEventListener(AUTH_INVALID_EVENT, handleAuthInvalid);
+    return () => window.removeEventListener(AUTH_INVALID_EVENT, handleAuthInvalid);
   }, [logout]);
 
   useEffect(() => {
     const token = localStorage.getItem("token");
     const expiry = token ? getTokenExpiry(token) : null;
     if (expiry === null) return undefined;
-    const timer = window.setTimeout(logout, Math.max(expiry - Date.now(), 0));
+    const timer = window.setTimeout(
+      () => logout("Your session has expired. Please sign in again."),
+      Math.max(expiry - Date.now(), 0)
+    );
     return () => window.clearTimeout(timer);
   }, [user, logout]);
 
   useEffect(() => {
     const token = localStorage.getItem("token");
+    localStorage.removeItem("user");
     if (!token) {
-      localStorage.removeItem("user");
       return undefined;
     }
 
@@ -148,14 +214,16 @@ function useAuth() {
           logout();
           return;
         }
-        localStorage.setItem("user", JSON.stringify(data.user));
         setUser(data.user);
       })
       .catch((error) => {
         if (!active || localStorage.getItem("token") !== token) return;
         localStorage.removeItem("user");
         const status = error.response?.status;
-        if (status === 401 || status === 403 || !hasValidTokenExpiry(token)) logout();
+        if (status === 401) logout("Your session has expired. Please sign in again.");
+        else if (status === 403) logout("Your session is no longer authorized. Please sign in again.");
+        else if (!hasValidTokenExpiry(token)) logout("Your session has expired. Please sign in again.");
+        else setError(getFriendlyErrorMessage(error, "Unable to verify your session."));
       })
       .finally(() => {
         if (active) setLoading(false);
@@ -164,20 +232,21 @@ function useAuth() {
     return () => { active = false; };
   }, [logout]);
 
-  return { user, loading, setLoading, saveAuth, logout };
+  return { user, loading, setLoading, saveAuth, logout, error, clearError };
 }
 
 function Layout({ user, logout, children }) {
+  const location = useLocation();
+  const showUserNav = !["/login", "/register"].includes(location.pathname);
   return (
     <div className="app">
       <header>
         <Link className="brand" to="/"><BrandLogo /><span>FaceAttend</span></Link>
-        {user && (
+        {user && showUserNav && (
           <nav>
             {user.role === "admin" ? <Link to="/admin">Admin Portal</Link> : <Link to="/student">My Attendance</Link>}
             <span className="user-name">{user.fullName}</span>
-            <span className="role-badge">{user.role === "admin" ? "Admin" : "Student"}</span>
-            <button className="logout-button" onClick={logout}>Logout</button>
+            <button className="logout-button" onClick={() => logout()}>Logout</button>
           </nav>
         )}
       </header>
@@ -203,7 +272,7 @@ function Login({ auth }) {
       localStorage.removeItem("redirect");
       navigate(search.get("redirect") || redirect, { replace: true });
     } catch (err) {
-      setError(err.response?.data?.message || "Login failed");
+      setError(getFriendlyErrorMessage(err, "Login failed. Please try again."));
     }
   }
 
@@ -224,13 +293,13 @@ function Login({ auth }) {
           <h2>Sign in to FaceAttend</h2>
           <p>Use your campus account to continue.</p>
         </div>
-        {error && <p className="error">{error}</p>}
+        <ErrorPopup message={error} onClose={() => setError("")} />
         <form onSubmit={submit}>
           <label>Email<input type="email" value={form.email} onChange={(e) => setForm({ ...form, email: e.target.value })} required /></label>
           <label>Password<input type="password" value={form.password} onChange={(e) => setForm({ ...form, password: e.target.value })} required /></label>
           <button type="submit">Login</button>
         </form>
-        <p className="auth-switch">New to FaceAttend? <Link to="/register">Create an account</Link></p>
+        <p className="auth-switch">Student access is provided through a professor's enrollment QR.</p>
       </section>
     </div>
   );
@@ -239,8 +308,7 @@ function Login({ auth }) {
 function Register() {
   const [search] = useSearchParams();
   const navigate = useNavigate();
-  const [role, setRole] = useState("student");
-  const [form, setForm] = useState({ fullName: "", studentId: "", department: "", field: "", semester: "", email: "", phone: "", password: "", adminSecretCode: "" });
+  const [form, setForm] = useState({ fullName: "", studentId: "", department: "", field: "", semester: "", email: "", phone: "", password: "" });
   const [face, setFace] = useState(null);
   const [error, setError] = useState("");
 
@@ -249,14 +317,14 @@ function Register() {
     setError("");
     const data = new FormData();
     Object.entries(form).forEach(([key, value]) => data.append(key, value));
-    data.append("role", role);
+    data.append("role", "student");
     data.append("invite", search.get("invite") || "");
     if (face) data.append("faceImage", face);
     try {
       await api.post("/api/auth/register", data, { headers: { "Content-Type": "multipart/form-data" } });
       navigate("/login");
     } catch (err) {
-      setError(err.response?.data?.message || "Registration failed");
+      setError(getFriendlyErrorMessage(err, "Registration failed. Please try again."));
     }
   }
 
@@ -265,37 +333,26 @@ function Register() {
       <aside className="auth-panel">
         <div className="auth-brand"><BrandLogo /><span>FaceAttend</span></div>
         <div>
-          <p className="eyebrow">GET STARTED</p>
-          <h1>Make every class count.</h1>
-          <p className="auth-tagline">Join your campus community and keep attendance simple.</p>
+          <p className="eyebrow">STUDENT ACCESS</p>
+          <h1>Join your professor's course.</h1>
+          <p className="auth-tagline">Use your professor's enrollment QR to create your student account.</p>
         </div>
-        <p className="auth-panel-footnote">Quick setup · One account · Ready for class</p>
+        <p className="auth-panel-footnote">Secure enrollment · Course-based access</p>
       </aside>
       <section className="card auth-card">
         <div className="auth-card-heading">
-          <p className="eyebrow">CREATE YOUR ACCOUNT</p>
-          <h2>Sign up for FaceAttend</h2>
-          <p>Enter your details to get started.</p>
+          <p className="eyebrow">{search.get("invite") ? "STUDENT ENROLLMENT" : "STUDENT ACCOUNT ACCESS"}</p>
+          <h2>{search.get("invite") ? "Complete your enrollment" : "Student details"}</h2>
+          <p>{search.get("invite") ? "Enter your details to join this course." : "A professor's enrollment QR is required to create a new account."}</p>
         </div>
-        {search.get("invite") && <p className="notice">You are registering through a student enrollment link.</p>}
-        {error && <p className="error">{error}</p>}
+        {!search.get("invite") && <p className="notice">Existing students can use this form to replace a face photo with their account details.</p>}
+        <ErrorPopup message={error} onClose={() => setError("")} />
         <form onSubmit={submit}>
-          <label>Register as
-            <select value={role} onChange={(e) => setRole(e.target.value)}>
-              <option value="student">Student</option>
-              <option value="admin">Admin (Professor)</option>
-            </select>
-          </label>
-          {role === "admin" && <label>Admin Secret Code<input type="password" value={form.adminSecretCode} onChange={(e) => setForm({ ...form, adminSecretCode: e.target.value })} required /></label>}
           <label>Full Name<input value={form.fullName} onChange={(e) => setForm({ ...form, fullName: e.target.value })} required /></label>
-          {role === "student" && (
-            <>
-              <label>Student ID<input value={form.studentId} onChange={(e) => setForm({ ...form, studentId: e.target.value })} required /></label>
-              <label>Department / Field<input value={form.department} onChange={(e) => setForm({ ...form, department: e.target.value, field: e.target.value })} required /></label>
-              <label>Semester (optional)<input value={form.semester} onChange={(e) => setForm({ ...form, semester: e.target.value })} /></label>
-              <label>Front-facing Face Photo<input type="file" accept="image/jpeg,image/png,image/webp" onChange={(e) => setFace(e.target.files?.[0] || null)} required /></label>
-            </>
-          )}
+          <label>Student ID<input value={form.studentId} onChange={(e) => setForm({ ...form, studentId: e.target.value })} required /></label>
+          <label>Department / Field<input value={form.department} onChange={(e) => setForm({ ...form, department: e.target.value, field: e.target.value })} required /></label>
+          <label>Semester (optional)<input value={form.semester} onChange={(e) => setForm({ ...form, semester: e.target.value })} /></label>
+          <label>Front-facing Face Photo<input type="file" accept="image/jpeg,image/png,image/webp" onChange={(e) => setFace(e.target.files?.[0] || null)} required /></label>
           <label>Email<input type="email" value={form.email} onChange={(e) => setForm({ ...form, email: e.target.value })} required /></label>
           <label>Phone (optional)<input value={form.phone} onChange={(e) => setForm({ ...form, phone: e.target.value })} /></label>
           <label>Password<input type="password" minLength="6" value={form.password} onChange={(e) => setForm({ ...form, password: e.target.value })} required /></label>
@@ -329,14 +386,31 @@ function StudentAttendance({ user }) {
   const joinQrRef = useRef(null);
 
   useEffect(() => {
-    Promise.all([api.get("/api/attendance/my"), api.get("/api/connections/my")])
+    let active = true;
+    const attendanceUrl = selectedCourseId
+      ? `/api/attendance/my?connectionId=${encodeURIComponent(selectedCourseId)}`
+      : "/api/attendance/my";
+    Promise.all([api.get(attendanceUrl), api.get("/api/connections/my")])
       .then(([attendance, courses]) => {
+        if (!active) return;
         setRecords(attendance.data);
         setConnections(courses.data);
       })
-      .catch((err) => setError(err.response?.data?.message || "Unable to load attendance"))
-      .finally(() => setLoading(false));
-  }, [user]);
+      .catch((err) => {
+        if (active) setError(getFriendlyErrorMessage(err, "Unable to load attendance."));
+      })
+      .finally(() => {
+        if (active) setLoading(false);
+      });
+    return () => { active = false; };
+  }, [user, selectedCourseId]);
+
+  function selectCourse(connectionId) {
+    if (connectionId === selectedCourseId) return;
+    setError("");
+    setLoading(true);
+    setSelectedCourseId(connectionId);
+  }
 
   const joinWithQr = useCallback(async (value) => {
     setScanError("");
@@ -352,10 +426,6 @@ function StudentAttendance({ user }) {
       return;
     }
     setJoining(true);
-    const locationCheck = verifySessionLocation(qrToken).then(
-      (data) => ({ data }),
-      (error) => ({ error })
-    );
     let connectionMessage = "";
     try {
       const { data } = await api.post("/api/connections", { qrToken });
@@ -367,23 +437,20 @@ function StudentAttendance({ user }) {
           .filter((session, index, list) => list.findIndex((entry) => entry._id === session._id) === index);
         return [{ ...existing, ...data, sessions }, ...items.filter((item) => key(item) !== connectionKey)];
       });
+      if (data._id !== selectedCourseId) setLoading(true);
       setSelectedCourseId(data._id);
       connectionMessage = `Connected to ${data.professorId.fullName} — ${data.courseName}.`;
-    } catch (err) {
-      setScanError(err.response?.data?.message || "Unable to connect to this course");
-    }
-    try {
-      const locationResult = await locationCheck;
-      if (locationResult.error) throw locationResult.error;
-      const location = locationResult.data;
+      const location = await verifySessionLocation(qrToken);
       setScanMessage(`${connectionMessage ? `${connectionMessage} ` : ""}${location.message} (${Math.round(location.distanceMeters)} m from campus center).`);
     } catch (err) {
-      setScanError((current) => [current, getLocationErrorMessage(err)].filter(Boolean).join(" "));
+      setScanError(connectionMessage
+        ? getLocationErrorMessage(err)
+        : getFriendlyErrorMessage(err, "Unable to connect to this course."));
       if (connectionMessage) setScanMessage(connectionMessage);
     } finally {
       setJoining(false);
     }
-  }, []);
+  }, [selectedCourseId]);
 
   useEffect(() => {
     joinQrRef.current = joinWithQr;
@@ -407,10 +474,10 @@ function StudentAttendance({ user }) {
           joinQrRef.current?.(result.getText());
         });
         if (!active) controls.stop();
-      } catch (scanFailure) {
+      } catch {
         if (!active) return;
         setScanning(false);
-        setScanError(scanFailure.message || "Unable to start the camera. Check camera permissions and try again.");
+        setScanError("Unable to start the camera. Check camera permissions and try again.");
       }
     }
     startScanner();
@@ -421,14 +488,7 @@ function StudentAttendance({ user }) {
   }, [scanning]);
 
   const selectedCourse = connections.find((connection) => connection._id === selectedCourseId);
-  const visibleRecords = selectedCourse
-    ? records.filter((record) => {
-      const session = record.sessionId;
-      const sessionProfessorId = session?.createdBy?._id || session?.createdBy;
-      return String(sessionProfessorId) === String(selectedCourse.professorId?._id || selectedCourse.professorId)
-        && (session?.className || session?.title) === selectedCourse.courseName;
-    })
-    : records;
+  const visibleRecords = records;
   const profileImage = assetUrl(user.faceImageUrl);
   const initials = user.fullName.split(/\s+/).filter(Boolean).slice(0, 2).map((part) => part[0]).join("").toUpperCase();
 
@@ -437,22 +497,25 @@ function StudentAttendance({ user }) {
       <div className="page-heading">
         <div><p className="eyebrow">STUDENT DASHBOARD</p><h1>My Attendance</h1><p>Review your courses, attendance and class check-ins.</p></div>
         <button onClick={() => { setScanError(""); setScanMessage(""); setScanning((value) => !value); }}>
-          {scanning ? "Stop QR Scanner" : "Scan Course QR"}
+          {scanning ? "Stop QR Scanner" : "Scan to Join Course"}
         </button>
       </div>
-      {error && <p className="error">{error}</p>}
+      <ErrorPopup
+        message={[error, scanError].filter(Boolean).join(" ")}
+        onClose={() => { setError(""); setScanError(""); }}
+      />
       <div className="student-dashboard">
         <aside className="card student-sidebar">
-          <h2>Connected Courses</h2>
-          <button className={`course-link ${!selectedCourseId ? "selected" : ""}`} onClick={() => setSelectedCourseId("")}>
-            <span>All attendance</span><span className="course-count">{records.length}</span>
+          <h2>Joined Professors / Courses</h2>
+          <button className={`course-link ${!selectedCourseId ? "selected" : ""}`} onClick={() => selectCourse("")}>
+            <span>All attendance</span>
           </button>
           {connections.map((connection) => (
-            <button className={`course-link ${selectedCourseId === connection._id ? "selected" : ""}`} key={connection._id} onClick={() => setSelectedCourseId(connection._id)}>
+            <button className={`course-link ${selectedCourseId === connection._id ? "selected" : ""}`} key={connection._id} onClick={() => selectCourse(connection._id)}>
               <span><strong>{connection.professorId?.fullName || "Professor"}</strong><small>{connection.courseName}</small></span>
             </button>
           ))}
-          {!loading && !connections.length && <p className="muted">Scan a professor's active course QR to connect.</p>}
+          {!loading && !connections.length && <p className="muted">Scan a professor's active course QR to join.</p>}
         </aside>
         <div className="student-content">
           {scanning && (
@@ -463,7 +526,6 @@ function StudentAttendance({ user }) {
               <button className="secondary" onClick={() => setScanning(false)}>Cancel scanning</button>
             </section>
           )}
-          {scanError && <p className="error">{scanError}</p>}
           {scanMessage && <p className="notice">{scanMessage}</p>}
 
           <section className="card personal-details">
@@ -532,6 +594,7 @@ function QRCheckin({ user, authLoading }) {
   const token = search.get("token");
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
+  const [missingTokenDismissed, setMissingTokenDismissed] = useState(false);
   const [loading, setLoading] = useState(false);
   const automaticCheckinToken = useRef("");
 
@@ -568,8 +631,13 @@ function QRCheckin({ user, authLoading }) {
   return (
     <section className="card narrow">
       <h1>Class Check-in</h1>
-      {!token && <p className="error">Missing QR token.</p>}
-      {error && <p className="error">{error}</p>}
+      <ErrorPopup
+        message={!token && !missingTokenDismissed ? "Missing QR token." : error}
+        onClose={() => {
+          setError("");
+          if (!token) setMissingTokenDismissed(true);
+        }}
+      />
       {message && <p className="notice">{message}</p>}
       <button disabled={!token || loading} onClick={verify}>{loading ? "Verifying..." : error ? "Try Location Check-in Again" : "Verify My Campus Location"}</button>
     </section>
@@ -586,6 +654,7 @@ function AdminPortal({ user }) {
   const [minutes, setMinutes] = useState(10);
   const [qr, setQr] = useState(null);
   const [enrollment, setEnrollment] = useState(null);
+  const [inviteSessionId, setInviteSessionId] = useState("");
   const [remaining, setRemaining] = useState("");
   const [error, setError] = useState("");
 
@@ -601,7 +670,7 @@ function AdminPortal({ user }) {
         setStudents(studentRes.data);
         setSessions(sessionRes.data);
       })
-      .catch((err) => setError(err.response?.data?.message || "Unable to load admin data"));
+      .catch((err) => setError(getFriendlyErrorMessage(err, "Unable to load admin data.")));
   }, [setError, setSessions, setStudents]);
 
   useEffect(() => {
@@ -623,14 +692,19 @@ function AdminPortal({ user }) {
     try {
       const { data } = await api.post("/api/sessions", { title: className, validityMinutes: minutes });
       setQr(data); setSessions((items) => [data, ...(items || [])]); setClassName("");
-    } catch (err) { setError(err.response?.data?.message || "Unable to create session"); }
+    } catch (err) { setError(getFriendlyErrorMessage(err, "Unable to create session.")); }
   }
 
   async function createInvite() {
+    const sessionId = inviteSessionId || sessions?.[0]?._id;
+    if (!sessionId) {
+      setError("Create a class session before generating an enrollment QR.");
+      return;
+    }
     try {
-      const { data } = await api.post("/api/invites", { validityMinutes: 60 });
+      const { data } = await api.post("/api/invites", { validityMinutes: 60, sessionId });
       setEnrollment(data);
-    } catch (err) { setError(err.response?.data?.message || "Unable to create enrollment QR"); }
+    } catch (err) { setError(getFriendlyErrorMessage(err, "Unable to create enrollment QR.")); }
   }
 
   async function openStudent(student) {
@@ -641,7 +715,7 @@ function AdminPortal({ user }) {
       const { data } = await api.get(`/api/students/${student._id}/attendance`);
       setHistory(data);
     } catch (err) {
-      setError(err.response?.data?.message || "Unable to load student attendance");
+      setError(getFriendlyErrorMessage(err, "Unable to load student attendance."));
     } finally {
       setHistoryLoading(false);
     }
@@ -649,28 +723,40 @@ function AdminPortal({ user }) {
 
   async function mark(sessionId, studentId, status) {
     const remarks = status === "Leave" ? window.prompt("Leave remark (optional)") || "" : "";
-    await api.put(`/api/attendance/${sessionId}/${studentId}`, { status, remarks });
-    if (selected) openStudent(selected);
+    try {
+      await api.put(`/api/attendance/${sessionId}/${studentId}`, { status, remarks });
+      if (selected) openStudent(selected);
+    } catch (err) {
+      setError(getFriendlyErrorMessage(err, "Unable to update attendance."));
+    }
   }
 
   async function markAbsent() {
     if (!qr?._id) return setError("Generate or select a class session first.");
-    const { data } = await api.post(`/api/attendance/mark-remaining-absent/${qr._id}`);
-    setError(""); alert(`${data.marked} absent record(s) added.`);
+    try {
+      const { data } = await api.post(`/api/attendance/mark-remaining-absent/${qr._id}`);
+      setError(""); alert(`${data.marked} absent record(s) added.`);
+    } catch (err) {
+      setError(getFriendlyErrorMessage(err, "Unable to update attendance."));
+    }
   }
 
   async function endSession() {
     if (!qr?._id) return;
-    await api.post(`/api/sessions/${qr._id}/end`);
-    setQr((current) => current ? { ...current, isActive: false } : current);
-    setStudents(null);
-    setSessions(null);
-    fetchAdminData()
-      .then(([studentRes, sessionRes]) => {
-        setStudents(studentRes.data);
-        setSessions(sessionRes.data);
-      })
-      .catch((err) => setError(err.response?.data?.message || "Unable to load admin data"));
+    try {
+      await api.post(`/api/sessions/${qr._id}/end`);
+      setQr((current) => current ? { ...current, isActive: false } : current);
+      setStudents(null);
+      setSessions(null);
+      fetchAdminData()
+        .then(([studentRes, sessionRes]) => {
+          setStudents(studentRes.data);
+          setSessions(sessionRes.data);
+        })
+        .catch((err) => setError(getFriendlyErrorMessage(err, "Unable to load admin data.")));
+    } catch (err) {
+      setError(getFriendlyErrorMessage(err, "Unable to end the session."));
+    }
   }
 
   return (
@@ -678,12 +764,24 @@ function AdminPortal({ user }) {
       <div className="page-heading">
         <div><p className="eyebrow">ADMIN DASHBOARD</p><h1>Admin Portal</h1><p>Manage student enrollment and class attendance sessions.</p></div>
       </div>
-      {error && <p className="error">{error}</p>}
+      <ErrorPopup message={error} onClose={() => setError("")} />
       <div className="grid">
         <div className="card">
           <h2>Enrollment QR</h2>
-          <button onClick={createInvite}>Generate Student Registration QR</button>
-          {enrollment && <div className="qr-box"><div className="qr-code-card"><QRCodeSVG value={enrollment.url} size={180} /></div><p><a href={enrollment.url} target="_blank" rel="noreferrer">Open registration link</a></p></div>}
+          <label>Course
+            <select
+              value={inviteSessionId || sessions?.[0]?._id || ""}
+              onChange={(event) => setInviteSessionId(event.target.value)}
+              disabled={!sessions?.length}
+            >
+              {!sessions?.length && <option value="">Create a class session first</option>}
+              {(sessions || []).map((session) => (
+                <option key={session._id} value={session._id}>{session.className || session.title}</option>
+              ))}
+            </select>
+          </label>
+          <button onClick={createInvite} disabled={!sessions?.length}>Generate Student Enrollment QR</button>
+          {enrollment && <div className="qr-box"><div className="qr-code-card"><QRCodeSVG value={enrollment.url} size={180} /></div><p>{enrollment.courseName}</p><p><a href={enrollment.url} target="_blank" rel="noreferrer">Open enrollment link</a></p></div>}
         </div>
         <div className="card">
           <h2>Class Attendance QR</h2>
@@ -739,6 +837,7 @@ function App() {
   const auth = useAuth();
   return (
     <Layout user={auth.user} logout={auth.logout}>
+      <ErrorPopup message={auth.error} onClose={auth.clearError} />
       <Routes>
         <Route path="/" element={auth.loading ? null : <Navigate to={auth.user ? (auth.user.role === "admin" ? "/admin" : "/student") : "/login"} replace />} />
         <Route path="/login" element={<Login auth={auth} />} />

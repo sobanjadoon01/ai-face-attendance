@@ -87,22 +87,18 @@ app.post("/api/auth/register", faceUpload.single("faceImage"), async (req, res) 
     const { role = "student", adminSecretCode, invite, fullName, studentId, department, field, semester, email, phone, password } = req.body;
     if (!["student", "admin"].includes(role)) return res.status(400).json({ message: "Invalid role" });
     if (role === "admin") {
+      if (await User.exists({ role: "admin", isActive: true })) {
+        return res.status(403).json({ message: "Admin account setup is disabled" });
+      }
       if (!process.env.ADMIN_SECRET_CODE || adminSecretCode !== process.env.ADMIN_SECRET_CODE) {
         return res.status(403).json({ message: "Invalid admin secret code" });
       }
     }
-    if (role === "student") {
-      if (invite) {
-        const validInvite = await EnrollmentInvite.findOne({
-          inviteToken: invite, isActive: true, expiresAt: { $gt: new Date() }
-        });
-        if (!validInvite) return res.status(400).json({ message: "Enrollment invite is invalid or expired" });
-      }
-      if (!studentId || !req.file) return res.status(400).json({ message: "Student ID and face photo are required" });
-      const detected = faceDetectImage(req.file.path);
-      if (!detected.ok) return res.status(400).json({ message: detected.message });
-    }
     if (!fullName || !email || !password) return res.status(400).json({ message: "Full name, email and password are required" });
+    if (role === "student" && (!studentId || !req.file)) {
+      return res.status(400).json({ message: "Student ID and face photo are required" });
+    }
+
     const existingUser = await User.findOne({ email: email.toLowerCase() });
     if (existingUser) {
       const canReplaceFaceImage = role === "student"
@@ -111,11 +107,37 @@ app.post("/api/auth/register", faceUpload.single("faceImage"), async (req, res) 
         && req.file
         && await bcrypt.compare(password, existingUser.passwordHash);
       if (!canReplaceFaceImage) return res.status(409).json({ message: "Email is already registered" });
+      const detected = faceDetectImage(req.file.path);
+      if (!detected.ok) return res.status(400).json({ message: detected.message });
       existingUser.faceImageUrl = await storeFaceImage(mongoose, req.file);
       await existingUser.save();
       return res.status(200).json({ token: signToken(existingUser), user: publicUser(existingUser) });
     }
-    if (role === "student" && await User.findOne({ studentId })) return res.status(409).json({ message: "Student ID is already registered" });
+
+    let enrollmentInvite;
+    let enrollmentSession;
+    if (role === "student") {
+      if (!invite) return res.status(403).json({ message: "A professor enrollment QR is required to create a student account" });
+      enrollmentInvite = await EnrollmentInvite.findOne({
+        inviteToken: invite, isActive: true, expiresAt: { $gt: new Date() }
+      });
+      if (!enrollmentInvite) return res.status(400).json({ message: "Enrollment invite is invalid or expired" });
+      const activeProfessor = await User.exists({
+        _id: enrollmentInvite.createdBy,
+        role: "admin",
+        isActive: true
+      });
+      if (!activeProfessor) return res.status(400).json({ message: "Enrollment invite is not linked to an active professor" });
+      enrollmentSession = await Session.findOne({
+        _id: enrollmentInvite.sessionId,
+        createdBy: enrollmentInvite.createdBy
+      });
+      if (!enrollmentSession) return res.status(400).json({ message: "Enrollment invite is not linked to a valid course" });
+      const detected = faceDetectImage(req.file.path);
+      if (!detected.ok) return res.status(400).json({ message: detected.message });
+      if (await User.findOne({ studentId })) return res.status(409).json({ message: "Student ID is already registered" });
+    }
+
     const faceImageUrl = req.file ? await storeFaceImage(mongoose, req.file) : "";
     const user = await User.create({
       fullName, studentId: role === "student" ? studentId : undefined,
@@ -123,6 +145,14 @@ app.post("/api/auth/register", faceUpload.single("faceImage"), async (req, res) 
       email, phone, passwordHash: await bcrypt.hash(password, 12),
       role, faceImageUrl
     });
+    if (role === "student") {
+      await CourseConnection.create({
+        studentId: user._id,
+        professorId: enrollmentInvite.createdBy,
+        courseName: enrollmentSession.className || enrollmentSession.title,
+        sessionId: enrollmentSession._id
+      });
+    }
     res.status(201).json({ token: signToken(user), user: publicUser(user) });
   } catch (error) {
     res.status(500).json({ message: error.message });
@@ -145,15 +175,22 @@ app.post("/api/auth/login", async (req, res) => {
 app.get("/api/auth/me", auth, (req, res) => res.json({ user: publicUser(req.user) }));
 
 app.post("/api/invites", auth, requireRole("admin"), async (req, res) => {
+  const session = await Session.findOne({
+    _id: req.body.sessionId,
+    createdBy: req.user._id
+  });
+  if (!session) return res.status(400).json({ message: "Select one of your class sessions" });
   const expiresAt = new Date(Date.now() + (Number(req.body.validityMinutes) || 60) * 60000);
   const invite = await EnrollmentInvite.create({
     inviteToken: crypto.randomBytes(24).toString("hex"),
     createdBy: req.user._id,
+    sessionId: session._id,
     expiresAt
   });
   res.status(201).json({
     inviteToken: invite.inviteToken,
     expiresAt: invite.expiresAt,
+    courseName: session.className || session.title,
     url: `${clientUrl}/register?invite=${invite.inviteToken}`
   });
 });
@@ -179,8 +216,8 @@ app.post("/api/sessions", auth, requireRole("admin"), async (req, res) => {
   });
 });
 
-app.get("/api/sessions", auth, requireRole("admin"), async (_req, res) => {
-  res.json(await Session.find().sort({ createdAt: -1 }).limit(100));
+app.get("/api/sessions", auth, requireRole("admin"), async (req, res) => {
+  res.json(await Session.find({ createdBy: req.user._id }).sort({ createdAt: -1 }).limit(100));
 });
 
 app.post("/api/connections", auth, requireRole("student"), async (req, res) => {
@@ -212,7 +249,11 @@ app.get("/api/connections/my", auth, requireRole("student"), async (req, res) =>
 });
 
 app.post("/api/sessions/:id/end", auth, requireRole("admin"), async (req, res) => {
-  const session = await Session.findByIdAndUpdate(req.params.id, { isActive: false }, { new: true });
+  const session = await Session.findOneAndUpdate(
+    { _id: req.params.id, createdBy: req.user._id },
+    { isActive: false },
+    { new: true }
+  );
   if (!session) return res.status(404).json({ message: "Session not found" });
   res.json(session);
 });
@@ -224,6 +265,13 @@ app.post("/api/qr/verify-location", auth, requireRole("student"), async (req, re
   }
   const session = await Session.findOne({ qrToken, isActive: true, expiresAt: { $gt: new Date() } });
   if (!session) return res.status(404).json({ message: "QR code is invalid or expired" });
+  const courseName = session.className || session.title;
+  const membership = await CourseConnection.exists({
+    studentId: req.user._id,
+    professorId: session.createdBy,
+    courseName
+  });
+  if (!membership) return res.status(403).json({ message: "Join this professor's course before checking in" });
   const distanceMeters = haversineMeters(Number(lat), Number(lng),
     Number(process.env.UNIV_LAT), Number(process.env.UNIV_LNG));
   const isInCampus = distanceMeters <= Number(process.env.UNIV_RADIUS_METERS || 500);
@@ -236,20 +284,60 @@ app.post("/api/qr/verify-location", auth, requireRole("student"), async (req, re
   res.json({ message: "Campus location verified", session, distanceMeters, isInCampus });
 });
 
-app.get("/api/students", auth, requireRole("admin"), async (_req, res) => {
-  res.json(await User.find({ role: "student", isActive: true }).select("-passwordHash").sort({ studentId: 1 }));
+app.get("/api/students", auth, requireRole("admin"), async (req, res) => {
+  const studentIds = await CourseConnection.distinct("studentId", { professorId: req.user._id });
+  res.json(await User.find({ _id: { $in: studentIds }, role: "student", isActive: true })
+    .select("-passwordHash").sort({ studentId: 1 }));
 });
 
 app.get("/api/students/:id/attendance", auth, async (req, res) => {
   if (req.user.role === "student" && req.user._id.toString() !== req.params.id) {
     return res.status(403).json({ message: "You can only view your own attendance" });
   }
-  const records = await Attendance.find({ studentId: req.params.id }).populate("sessionId", "title className").sort({ createdAt: -1 });
+  if (req.user.role !== "student" && req.user.role !== "admin") {
+    return res.status(403).json({ message: "You are not allowed to view attendance" });
+  }
+  let sessionIds;
+  if (req.user.role === "admin") {
+    const connections = await CourseConnection.find({
+      studentId: req.params.id,
+      professorId: req.user._id
+    }).select("courseName");
+    if (!connections.length) return res.status(403).json({ message: "Student is not enrolled in your courses" });
+    const courseConditions = connections.flatMap(({ courseName }) => [
+      { className: courseName },
+      { title: courseName }
+    ]);
+    sessionIds = await Session.distinct("_id", {
+      createdBy: req.user._id,
+      $or: courseConditions
+    });
+  }
+  const records = await Attendance.find({
+    studentId: req.params.id,
+    ...(sessionIds ? { sessionId: { $in: sessionIds } } : {})
+  }).populate("sessionId", "title className").sort({ createdAt: -1 });
   res.json(records);
 });
 
 app.get("/api/attendance/my", auth, requireRole("student"), async (req, res) => {
-  const records = await Attendance.find({ studentId: req.user._id })
+  let sessionFilter = {};
+  if (req.query.connectionId) {
+    if (!mongoose.isValidObjectId(req.query.connectionId)) {
+      return res.status(400).json({ message: "Invalid course selection" });
+    }
+    const connection = await CourseConnection.findOne({
+      _id: req.query.connectionId,
+      studentId: req.user._id
+    });
+    if (!connection) return res.status(404).json({ message: "Course membership not found" });
+    const sessions = await Session.find({
+      createdBy: connection.professorId,
+      $or: [{ className: connection.courseName }, { title: connection.courseName }]
+    }).select("_id");
+    sessionFilter = { sessionId: { $in: sessions.map(({ _id }) => _id) } };
+  }
+  const records = await Attendance.find({ studentId: req.user._id, ...sessionFilter })
     .populate({ path: "sessionId", select: "title className createdBy", populate: { path: "createdBy", select: "fullName" } })
     .sort({ createdAt: -1 });
   res.json(records);
@@ -258,8 +346,14 @@ app.get("/api/attendance/my", auth, requireRole("student"), async (req, res) => 
 app.put("/api/attendance/:sessionId/:studentId", auth, requireRole("admin"), async (req, res) => {
   const { status, remarks = "", lat, lng, distanceMeters, isInCampus } = req.body;
   if (!["Present", "Absent", "Leave"].includes(status)) return res.status(400).json({ message: "Invalid status" });
-  const session = await Session.findById(req.params.sessionId);
+  const session = await Session.findOne({ _id: req.params.sessionId, createdBy: req.user._id });
   if (!session) return res.status(404).json({ message: "Session not found" });
+  const membership = await CourseConnection.exists({
+    studentId: req.params.studentId,
+    professorId: req.user._id,
+    courseName: session.className || session.title
+  });
+  if (!membership) return res.status(403).json({ message: "Student is not enrolled in this course" });
   const now = new Date();
   const record = await Attendance.findOneAndUpdate(
     { studentId: req.params.studentId, sessionId: req.params.sessionId },
@@ -281,9 +375,13 @@ app.put("/api/attendance/:sessionId/:studentId", auth, requireRole("admin"), asy
 });
 
 app.post("/api/attendance/mark-remaining-absent/:sessionId", auth, requireRole("admin"), async (req, res) => {
-  const session = await Session.findById(req.params.sessionId);
+  const session = await Session.findOne({ _id: req.params.sessionId, createdBy: req.user._id });
   if (!session) return res.status(404).json({ message: "Session not found" });
-  const students = await User.find({ role: "student", isActive: true }).select("_id");
+  const studentIds = await CourseConnection.distinct("studentId", {
+    professorId: req.user._id,
+    courseName: session.className || session.title
+  });
+  const students = await User.find({ _id: { $in: studentIds }, role: "student", isActive: true }).select("_id");
   const now = new Date();
   let marked = 0;
   for (const student of students) {
@@ -332,6 +430,12 @@ app.post("/api/attendance/ai-mark", serviceAuth, attendanceUpload.single("snapsh
     if (!studentId || !sessionId || !req.file) return res.status(400).json({ message: "studentId, sessionId and snapshot are required" });
     const session = await Session.findOne({ _id: sessionId, isActive: true, expiresAt: { $gt: new Date() } });
     if (!session) return res.status(403).json({ message: "No active session found" });
+    const membership = await CourseConnection.exists({
+      studentId,
+      professorId: session.createdBy,
+      courseName: session.className || session.title
+    });
+    if (!membership) return res.status(403).json({ message: "Student is not enrolled in this course" });
     const checkin = await QrCheckin.findOne({
       studentId, sessionId, isInCampus: true, expiresAt: { $gt: new Date() }
     });
