@@ -141,6 +141,54 @@ function LoadingOverlay({ active, message = "Loading..." }) {
   );
 }
 
+function PopupModal({ title, onClose, children, className = "" }) {
+  useEffect(() => {
+    function handleKeyDown(event) {
+      if (event.key === "Escape") onClose();
+    }
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [onClose]);
+
+  return (
+    <div className="modal-backdrop" role="presentation" onMouseDown={(event) => {
+      if (event.target === event.currentTarget) onClose();
+    }}>
+      <section className={`popup-modal card ${className}`} role="dialog" aria-modal="true" aria-label={title}>
+        <div className="popup-modal-heading">
+          <h2>{title}</h2>
+          <button className="modal-close" type="button" onClick={onClose} aria-label={`Close ${title}`}>×</button>
+        </div>
+        {children}
+      </section>
+    </div>
+  );
+}
+
+function PortalSidebar({ expanded, onToggleExpanded, mobileOpen, onCloseMobile, children }) {
+  return (
+    <>
+      {mobileOpen && <button className="sidebar-scrim" type="button" onClick={onCloseMobile} aria-label="Close navigation menu" />}
+      <aside className={`card portal-sidebar ${expanded ? "" : "collapsed"} ${mobileOpen ? "mobile-open" : ""}`}>
+        <button
+          className="sidebar-collapse-toggle"
+          type="button"
+          onClick={onToggleExpanded}
+          aria-label={expanded ? "Collapse sidebar" : "Expand sidebar"}
+          title={expanded ? "Collapse sidebar" : "Expand sidebar"}
+        >
+          <span aria-hidden="true">{expanded ? "‹" : "›"}</span>
+        </button>
+        {children}
+      </aside>
+    </>
+  );
+}
+
+function SidebarMenuButton({ onClick }) {
+  return <button className="sidebar-menu-trigger secondary" type="button" onClick={onClick}>☰ Menu</button>;
+}
+
 async function verifySessionLocation(qrToken) {
   if (!navigator.geolocation) throw new Error("Geolocation is unavailable in this browser.");
   let position;
@@ -413,6 +461,10 @@ function StudentAttendance({ user }) {
   const [loading, setLoading] = useState(true);
   const [scanning, setScanning] = useState(false);
   const [joining, setJoining] = useState(false);
+  const [cameraStarting, setCameraStarting] = useState(false);
+  const [activeModal, setActiveModal] = useState("");
+  const [sidebarExpanded, setSidebarExpanded] = useState(true);
+  const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
   const [profileImageError, setProfileImageError] = useState(false);
   const videoRef = useRef(null);
   const joinQrRef = useRef(null);
@@ -438,10 +490,25 @@ function StudentAttendance({ user }) {
   }, [user, selectedCourseId]);
 
   function selectCourse(connectionId) {
-    if (connectionId === selectedCourseId || joining) return;
+    if (joining) return;
+    setMobileSidebarOpen(false);
+    if (connectionId === selectedCourseId) return;
     setError("");
     setLoading(true);
     setSelectedCourseId(connectionId);
+  }
+
+  function openScanner() {
+    setScanError("");
+    setScanMessage("");
+    setActiveModal("scanner");
+    setScanning(true);
+  }
+
+  function closeScanner() {
+    setScanning(false);
+    setCameraStarting(false);
+    setActiveModal((current) => current === "scanner" ? "" : current);
   }
 
   const joinWithQr = useCallback(async (value) => {
@@ -489,35 +556,47 @@ function StudentAttendance({ user }) {
   }, [joinWithQr]);
 
   useEffect(() => {
-    if (!scanning || !videoRef.current) return undefined;
+    if (!scanning || activeModal !== "scanner" || !videoRef.current) return undefined;
     let active = true;
     let controls;
+    const videoElement = videoRef.current;
+    function stopCamera() {
+      controls?.stop();
+      videoElement.srcObject?.getTracks?.().forEach((track) => track.stop());
+      videoElement.srcObject = null;
+    }
     async function startScanner() {
+      setCameraStarting(true);
       try {
         const { BrowserMultiFormatReader } = await import("@zxing/browser");
         if (!active) return;
         const reader = new BrowserMultiFormatReader();
-        controls = await reader.decodeFromVideoDevice(undefined, videoRef.current, (result, _error, scannerControls) => {
+        controls = await reader.decodeFromVideoDevice(undefined, videoElement, (result, _error, scannerControls) => {
           controls = scannerControls || controls;
           if (!active || !result) return;
           active = false;
-          controls?.stop();
+          stopCamera();
           setScanning(false);
+          setCameraStarting(false);
+          setActiveModal("");
           joinQrRef.current?.(result.getText());
         });
-        if (!active) controls.stop();
+        if (!active) stopCamera();
+        else setCameraStarting(false);
       } catch {
         if (!active) return;
+        setCameraStarting(false);
         setScanning(false);
+        setActiveModal("");
         setScanError("Unable to start the camera. Check camera permissions and try again.");
       }
     }
     startScanner();
     return () => {
       active = false;
-      controls?.stop();
+      stopCamera();
     };
-  }, [scanning]);
+  }, [scanning, activeModal]);
 
   const selectedCourse = connections.find((connection) => connection._id === selectedCourseId);
   const visibleRecords = records;
@@ -528,72 +607,41 @@ function StudentAttendance({ user }) {
     <section>
       <div className="page-heading">
         <div><p className="eyebrow">STUDENT DASHBOARD</p><h1>My Attendance</h1><p>Review your courses, attendance and class check-ins.</p></div>
-        <button disabled={joining} onClick={() => { setScanError(""); setScanMessage(""); setScanning((value) => !value); }}>
-          {scanning ? "Stop QR Scanner" : "Scan to Join Course"}
-        </button>
+        <SidebarMenuButton onClick={() => setMobileSidebarOpen(true)} />
       </div>
       <ErrorPopup
         message={[error, scanError].filter(Boolean).join(" ")}
         onClose={() => { setError(""); setScanError(""); }}
       />
-      <div className="student-dashboard">
-        <aside className="card student-sidebar">
-          <h2>Joined Professors / Courses</h2>
-          <button disabled={loading || joining} className={`course-link ${!selectedCourseId ? "selected" : ""}`} onClick={() => selectCourse("")}>
-            <span>All attendance</span>
+      <div className={`student-dashboard ${sidebarExpanded ? "" : "sidebar-collapsed"}`}>
+        <PortalSidebar
+          expanded={sidebarExpanded}
+          onToggleExpanded={() => setSidebarExpanded((value) => !value)}
+          mobileOpen={mobileSidebarOpen}
+          onCloseMobile={() => setMobileSidebarOpen(false)}
+        >
+          <div className="sidebar-heading"><h2><span className="sidebar-label">Joined courses</span></h2></div>
+          <button className="sidebar-action" type="button" onClick={() => { setActiveModal("profile"); setMobileSidebarOpen(false); }}>
+            <span className="sidebar-icon">◎</span><span className="sidebar-label">Personal Details</span>
+          </button>
+          <button className="sidebar-action" type="button" disabled={!selectedCourse} onClick={() => { setActiveModal("course-sessions"); setMobileSidebarOpen(false); }}>
+            <span className="sidebar-icon">▤</span><span className="sidebar-label">Course Sessions</span>
+          </button>
+          <button disabled={loading || joining} className={`portal-nav-item ${!selectedCourseId ? "selected" : ""}`} onClick={() => selectCourse("")} title="All attendance">
+            <span className="sidebar-icon">A</span><span className="sidebar-label">All attendance</span>
           </button>
           {connections.map((connection) => (
-            <button disabled={loading || joining} className={`course-link ${selectedCourseId === connection._id ? "selected" : ""}`} key={connection._id} onClick={() => selectCourse(connection._id)}>
-              <span><strong>{connection.professorId?.fullName || "Professor"}</strong><small>{connection.courseName}</small></span>
+            <button disabled={loading || joining} className={`portal-nav-item ${selectedCourseId === connection._id ? "selected" : ""}`} key={connection._id} onClick={() => selectCourse(connection._id)} title={`${connection.professorId?.fullName || "Professor"} — ${connection.courseName}`}>
+              <span className="sidebar-icon">{connection.professorId?.fullName?.charAt(0)?.toUpperCase() || "P"}</span>
+              <span className="sidebar-label"><strong>{connection.professorId?.fullName || "Professor"}</strong><small>{connection.courseName}</small></span>
             </button>
           ))}
           {!loading && !connections.length && <p className="muted">Scan a professor's active course QR to join.</p>}
-        </aside>
+        </PortalSidebar>
         <div className="student-content">
-          {scanning && (
-            <section className="card scanner-card">
-              <div><h2>Scan a Course QR</h2><p>Point your camera at a professor's active session QR code.</p></div>
-              <video ref={videoRef} className="qr-scanner-video" autoPlay muted playsInline />
-              {joining && <p className="muted">Connecting to course and verifying location...</p>}
-              <button className="secondary" disabled={joining} onClick={() => setScanning(false)}>Cancel scanning</button>
-            </section>
-          )}
           {scanMessage && <p className="notice">{scanMessage}</p>}
 
-          <section className="card personal-details">
-            <div className="profile-image">
-              {profileImage && !profileImageError
-                ? <img src={profileImage} alt={`${user.fullName}'s profile`} onError={() => setProfileImageError(true)} />
-                : <span aria-label="Profile image unavailable">{initials || "S"}</span>}
-            </div>
-            <div className="profile-information">
-              <p className="eyebrow">PERSONAL DETAILS</p>
-              <h2>{user.fullName}</h2>
-              <div className="profile-fields">
-                <p><strong>Student ID</strong>{user.studentId || "—"}</p>
-                <p><strong>Email</strong>{user.email || "—"}</p>
-                <p><strong>Department / Field</strong>{user.department || user.field || "—"}</p>
-                <p><strong>Semester</strong>{user.semester || "—"}</p>
-              </div>
-            </div>
-          </section>
-
-          {selectedCourse && (
-            <section className="card course-details">
-              <p className="eyebrow">CONNECTED COURSE</p>
-              <h2>{selectedCourse.courseName}</h2>
-              <p>Professor: <strong>{selectedCourse.professorId?.fullName || "Professor"}</strong></p>
-              <h3>Course Sessions</h3>
-              {selectedCourse.sessions?.length
-                ? <ul className="course-sessions">{selectedCourse.sessions.map((session) => (
-                  <li key={session._id}>
-                    <span>{session.title || session.className}</span>
-                    <small>{new Date(session.createdAt).toLocaleString()} · {session.isActive && new Date(session.expiresAt) > new Date() ? "Live" : "Ended"}</small>
-                  </li>
-                ))}</ul>
-                : <p className="muted">No sessions are listed for this course yet.</p>}
-            </section>
-          )}
+          {selectedCourse && <p className="selected-course-caption">Showing attendance for <strong>{selectedCourse.professorId?.fullName}</strong> · {selectedCourse.courseName}</p>}
 
           <section className="card attendance-card">
             <div className="section-heading"><h2>{selectedCourse ? `${selectedCourse.courseName} Attendance` : "Attendance History"}</h2></div>
@@ -613,6 +661,45 @@ function StudentAttendance({ user }) {
           </section>
         </div>
       </div>
+      <button className="student-scanner-trigger" type="button" disabled={joining} onClick={openScanner}>
+        <span aria-hidden="true">⌕</span> Scan to Join Course
+      </button>
+      {activeModal === "profile" && <PopupModal title="Personal Details" onClose={() => setActiveModal("")}>
+        <div className="personal-details modal-personal-details">
+          <div className="profile-image">
+            {profileImage && !profileImageError
+              ? <img src={profileImage} alt={`${user.fullName}'s profile`} onError={() => setProfileImageError(true)} />
+              : <span aria-label="Profile image unavailable">{initials || "S"}</span>}
+          </div>
+          <div className="profile-information">
+            <h3>{user.fullName}</h3>
+            <div className="profile-fields">
+              <p><strong>Student ID</strong>{user.studentId || "—"}</p>
+              <p><strong>Email</strong>{user.email || "—"}</p>
+              <p><strong>Department / Field</strong>{user.department || user.field || "—"}</p>
+              <p><strong>Semester</strong>{user.semester || "—"}</p>
+            </div>
+          </div>
+        </div>
+      </PopupModal>}
+      {activeModal === "course-sessions" && selectedCourse && <PopupModal title={selectedCourse.courseName} onClose={() => setActiveModal("")}>
+        <p>Professor: <strong>{selectedCourse.professorId?.fullName || "Professor"}</strong></p>
+        <h3 className="subheading">Course Sessions</h3>
+        {selectedCourse.sessions?.length
+          ? <ul className="course-sessions">{selectedCourse.sessions.map((courseSession) => (
+            <li key={courseSession._id}>
+              <span>{courseSession.title || courseSession.className}</span>
+              <small>{new Date(courseSession.createdAt).toLocaleString()} · {courseSession.isActive && new Date(courseSession.expiresAt) > new Date() ? "Live" : "Ended"}</small>
+            </li>
+          ))}</ul>
+          : <p className="muted">No sessions are listed for this course yet.</p>}
+      </PopupModal>}
+      {activeModal === "scanner" && <PopupModal title="Scan a Course QR" onClose={closeScanner} className="scanner-modal">
+        <p>Point your camera at a professor's active session QR code.</p>
+        <video ref={videoRef} className="qr-scanner-video" autoPlay muted playsInline />
+        {cameraStarting && <p className="camera-loading">Starting camera...</p>}
+        <button className="secondary" disabled={joining} onClick={closeScanner}>Close Scanner</button>
+      </PopupModal>}
       <LoadingOverlay
         active={loading || joining}
         message={joining ? "Joining course and checking campus location..." : "Loading attendance and courses..."}
@@ -689,6 +776,9 @@ function AdminPortal({ user }) {
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [createdCredentials, setCreatedCredentials] = useState(null);
+  const [sidebarExpanded, setSidebarExpanded] = useState(true);
+  const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
+  const [activeModal, setActiveModal] = useState("");
   const selected = (professors || []).find((professor) => professor._id === selectedId);
 
   const loadProfessors = useCallback(async () => {
@@ -748,6 +838,7 @@ function AdminPortal({ user }) {
       setSelectedId(data._id);
       setForm({ fullName: "", phone: "", email: "", courses: "", password: "" });
       setCreatedCredentials({ email: data.email, password: generatedPassword });
+      setActiveModal("");
       setNotice("Professor account created. Share this generated password securely.");
       try {
         await loadProfessors();
@@ -774,30 +865,36 @@ function AdminPortal({ user }) {
     <section>
       <div className="page-heading">
         <div><p className="eyebrow">CAMPUS MANAGEMENT</p><h1>Welcome, {user.fullName}</h1><p>Manage professor accounts and their assigned courses.</p></div>
+        <SidebarMenuButton onClick={() => setMobileSidebarOpen(true)} />
       </div>
       <ErrorPopup message={error} onClose={() => setError("")} />
       {notice && <p className="notice" role="status">{notice}</p>}
-      {createdCredentials && <div className="card created-credentials">
-        <div><strong>New professor password</strong><span>{createdCredentials.email}</span><code>{createdCredentials.password}</code></div>
-        <button type="button" className="secondary" onClick={copyCreatedPassword}>Copy Password</button>
-        <button type="button" className="secondary" onClick={() => setCreatedCredentials(null)}>Dismiss</button>
-      </div>}
-      <div className="portal-layout">
-        <aside className="card portal-sidebar">
-          <div className="sidebar-heading"><h2>Professors</h2><span className="course-count">{professors?.length || 0}</span></div>
+      <div className={`portal-layout ${sidebarExpanded ? "" : "sidebar-collapsed"}`}>
+        <PortalSidebar
+          expanded={sidebarExpanded}
+          onToggleExpanded={() => setSidebarExpanded((value) => !value)}
+          mobileOpen={mobileSidebarOpen}
+          onCloseMobile={() => setMobileSidebarOpen(false)}
+        >
+          <div className="sidebar-heading"><h2><span className="sidebar-label">Professors</span></h2><span className="course-count">{professors?.length || 0}</span></div>
+          <button className="sidebar-action" type="button" title="Create Professor" onClick={() => { setActiveModal("create-professor"); setMobileSidebarOpen(false); }}>
+            <span className="sidebar-icon">+</span><span className="sidebar-label">Create Professor</span>
+          </button>
           {professors === null && <p className="muted">Loading accounts...</p>}
           {(professors || []).map((professor) => (
             <button
               type="button"
               className={`portal-nav-item ${selectedId === professor._id ? "selected" : ""}`}
               key={professor._id}
-              onClick={() => setSelectedId(professor._id)}
+              title={professor.fullName}
+              onClick={() => { setSelectedId(professor._id); setMobileSidebarOpen(false); }}
             >
-              <span>{professor.fullName}</span><small>{professor.courses?.length || 0} courses</small>
+              <span className="sidebar-icon">{professor.fullName?.charAt(0)?.toUpperCase() || "P"}</span>
+              <span className="sidebar-label">{professor.fullName}<small>{professor.courses?.length || 0} courses</small></span>
             </button>
           ))}
           {professors?.length === 0 && <p className="muted">No professor accounts yet.</p>}
-        </aside>
+        </PortalSidebar>
         <div className="portal-main">
           {selected ? (
             <div className="card">
@@ -822,24 +919,30 @@ function AdminPortal({ user }) {
           ) : (
             <div className="card empty-state"><h2>Professor accounts</h2><p>Select an account to see its courses and activity.</p></div>
           )}
-          <div className="card">
-            <p className="eyebrow">NEW ACCOUNT</p>
-            <h2>Create Professor</h2>
-            <form onSubmit={createProfessor}>
-              <label>Name<input value={form.fullName} onChange={(event) => setForm({ ...form, fullName: event.target.value })} required /></label>
-              <label>Phone number<input type="tel" value={form.phone} onChange={(event) => setForm({ ...form, phone: event.target.value })} required /></label>
-              <label>Email<input type="email" value={form.email} onChange={(event) => setForm({ ...form, email: event.target.value })} required /></label>
-              <label>Course name(s)<textarea rows="3" value={form.courses} onChange={(event) => setForm({ ...form, courses: event.target.value })} placeholder="Separate course names with commas or new lines" required /></label>
-              <label>Generated password<input value={form.password} readOnly autoComplete="new-password" placeholder="Generate a password before creating the account" required /></label>
-              <div className="actions">
-                <button type="button" className="secondary" onClick={generatePassword}>Auto-Generate Password</button>
-                <button type="button" className="secondary" onClick={copyPassword} disabled={!form.password}>Copy Password</button>
-              </div>
-              <button type="submit" disabled={saving || !form.password}>{saving ? "Creating..." : "Create Professor"}</button>
-            </form>
-          </div>
         </div>
       </div>
+      {activeModal === "create-professor" && <PopupModal title="Create Professor" onClose={() => setActiveModal("")}>
+        <form onSubmit={createProfessor}>
+          <label>Name<input value={form.fullName} onChange={(event) => setForm({ ...form, fullName: event.target.value })} required /></label>
+          <label>Phone number<input type="tel" value={form.phone} onChange={(event) => setForm({ ...form, phone: event.target.value })} required /></label>
+          <label>Email<input type="email" value={form.email} onChange={(event) => setForm({ ...form, email: event.target.value })} required /></label>
+          <label>Course name(s)<textarea rows="3" value={form.courses} onChange={(event) => setForm({ ...form, courses: event.target.value })} placeholder="Separate course names with commas or new lines" required /></label>
+          <label>Generated password<input value={form.password} readOnly autoComplete="new-password" placeholder="Generate a password before creating the account" required /></label>
+          <div className="actions">
+            <button type="button" className="secondary" onClick={generatePassword} disabled={saving}>Auto-Generate Password</button>
+            <button type="button" className="secondary" onClick={copyPassword} disabled={!form.password || saving}>Copy Password</button>
+          </div>
+          <button type="submit" disabled={saving || !form.password}>{saving ? "Creating..." : "Create Professor"}</button>
+        </form>
+      </PopupModal>}
+      {createdCredentials && <PopupModal title="Professor account created" onClose={() => setCreatedCredentials(null)} className="credentials-modal">
+        <p>Share this generated password securely with {createdCredentials.email}.</p>
+        <code>{createdCredentials.password}</code>
+        <div className="actions">
+          <button type="button" onClick={copyCreatedPassword}>Copy Password</button>
+          <button type="button" className="secondary" onClick={() => setCreatedCredentials(null)}>Done</button>
+        </div>
+      </PopupModal>}
       <LoadingOverlay
         active={professors === null || saving}
         message={saving ? "Creating Professor account..." : "Loading professor accounts..."}
@@ -851,18 +954,14 @@ function AdminPortal({ user }) {
 function StudentDetailModal({ student, history, loading, courseName, session, actionDisabled, onClose, onMark }) {
   if (!student) return null;
   return (
-    <div className="modal-backdrop" role="presentation" onMouseDown={(event) => {
-      if (event.target === event.currentTarget) onClose();
-    }}>
-      <section className="student-modal card" role="dialog" aria-modal="true" aria-labelledby="student-modal-title">
-        <button className="modal-close" type="button" onClick={onClose} aria-label="Close student details">×</button>
+    <PopupModal title={`${student.fullName} details`} onClose={onClose} className="student-modal">
         <div className="student-modal-heading">
           <div className="profile-image">
             {student.faceImageUrl ? <img src={assetUrl(student.faceImageUrl)} alt={`${student.fullName} profile`} /> : student.fullName?.charAt(0)}
           </div>
           <div>
             <p className="eyebrow">{courseName}</p>
-            <h2 id="student-modal-title">{student.fullName}</h2>
+            <h3>{student.fullName}</h3>
             <p>{student.studentId} · {student.email}</p>
             <p>{student.field || student.department || "Student"}</p>
           </div>
@@ -885,8 +984,7 @@ function StudentDetailModal({ student, history, loading, courseName, session, ac
             </tbody>
           </table>
         </div>
-      </section>
-    </div>
+    </PopupModal>
   );
 }
 
@@ -901,6 +999,8 @@ function ProfessorPortal({ user }) {
   const [history, setHistory] = useState([]);
   const [historyLoading, setHistoryLoading] = useState(false);
   const [session, setSession] = useState(null);
+  const [sessionRemaining, setSessionRemaining] = useState(0);
+  const [sessionExpired, setSessionExpired] = useState(false);
   const [minutes, setMinutes] = useState(10);
   const [invite, setInvite] = useState(null);
   const [inviteSessionId, setInviteSessionId] = useState("");
@@ -908,6 +1008,9 @@ function ProfessorPortal({ user }) {
   const [notice, setNotice] = useState("");
   const [loading, setLoading] = useState(Boolean(courseName));
   const [busyAction, setBusyAction] = useState("");
+  const [activeTool, setActiveTool] = useState("");
+  const [sidebarExpanded, setSidebarExpanded] = useState(true);
+  const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
 
   useEffect(() => {
     if (!courseName) return undefined;
@@ -919,9 +1022,16 @@ function ProfessorPortal({ user }) {
     ]).then(([studentResponse, sessionResponse, statsResponse]) => {
       if (!active) return;
       setStudents(studentResponse.data);
-      setSessions(sessionResponse.data);
+      const currentTime = Date.now();
+      const courseSessions = sessionResponse.data.map((item) => {
+        const expiresAt = new Date(item.expiresAt).getTime();
+        return item.isActive && (!Number.isFinite(expiresAt) || expiresAt <= currentTime)
+          ? { ...item, isActive: false }
+          : item;
+      });
+      setSessions(courseSessions);
       setStats(statsResponse.data);
-      setInviteSessionId(sessionResponse.data[0]?._id || "");
+      setInviteSessionId(courseSessions[0]?._id || "");
     }).catch((err) => {
       if (active) setError(getFriendlyErrorMessage(err, "Unable to load course data."));
     }).finally(() => {
@@ -930,11 +1040,36 @@ function ProfessorPortal({ user }) {
     return () => { active = false; };
   }, [courseName]);
 
+  const activeSessionId = session?._id;
+  const activeSessionExpiry = session?.expiresAt;
+  useEffect(() => {
+    if (!activeSessionId || !activeSessionExpiry) return undefined;
+    const timer = window.setInterval(() => {
+      const expiresAt = new Date(activeSessionExpiry).getTime();
+      const seconds = Number.isFinite(expiresAt)
+        ? Math.max(0, Math.ceil((expiresAt - Date.now()) / 1000))
+        : 0;
+      setSessionRemaining(seconds);
+      if (seconds === 0) {
+        setSession((current) => current?._id === activeSessionId ? null : current);
+        setSessions((current) => current.map((item) => item._id === activeSessionId ? { ...item, isActive: false } : item));
+        setSessionExpired(true);
+      }
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [activeSessionId, activeSessionExpiry]);
+
   function selectCourse(nextCourse) {
-    if (!nextCourse || nextCourse === courseName || busyAction) return;
+    if (busyAction) return;
+    setMobileSidebarOpen(false);
+    if (!nextCourse || nextCourse === courseName) return;
     setSelected(null);
     setSession(null);
+    setSessionRemaining(0);
+    setSessionExpired(false);
     setInvite(null);
+    setSessions([]);
+    setActiveTool("");
     setLoading(true);
     setCourseName(nextCourse);
   }
@@ -950,7 +1085,10 @@ function ProfessorPortal({ user }) {
       setLoading(true);
       setSelected(null);
       setSession(null);
+      setSessionRemaining(0);
+      setSessionExpired(false);
       setInvite(null);
+      setActiveTool("");
       setCourseName(newCourse.trim());
       setNewCourse("");
       setNotice("Course added to your account.");
@@ -968,10 +1106,19 @@ function ProfessorPortal({ user }) {
     setBusyAction("Creating attendance QR...");
     try {
       const { data } = await api.post("/api/sessions", { courseName, validityMinutes: minutes });
-      setSession(data);
       setSessions((current) => [data, ...current]);
       setInviteSessionId(data._id);
       setNotice("");
+      const expiresAt = new Date(data.expiresAt).getTime();
+      if (data.isActive === false || !Number.isFinite(expiresAt) || expiresAt <= Date.now()) {
+        setSession(null);
+        setSessionRemaining(0);
+        setSessionExpired(true);
+      } else {
+        setSession(data);
+        setSessionRemaining(Math.max(0, Math.ceil((expiresAt - Date.now()) / 1000)));
+        setSessionExpired(false);
+      }
     } catch (err) {
       setError(getFriendlyErrorMessage(err, "Unable to create class session."));
     } finally {
@@ -995,6 +1142,13 @@ function ProfessorPortal({ user }) {
     } finally {
       setBusyAction("");
     }
+  }
+
+  async function openRegistrationQr() {
+    setActiveTool("registration");
+    setMobileSidebarOpen(false);
+    setInvite(null);
+    await createInvite();
   }
 
   async function openStudent(student) {
@@ -1031,13 +1185,22 @@ function ProfessorPortal({ user }) {
 
   async function endSession() {
     if (busyAction || !session?._id) return;
+    const sessionId = session._id;
     setBusyAction("Ending session...");
     try {
-      await api.post(`/api/sessions/${session._id}/end`);
-      setSession((current) => current ? { ...current, isActive: false } : current);
-      setSessions((current) => current.map((item) => item._id === session._id ? { ...item, isActive: false } : item));
+      await api.post(`/api/sessions/${sessionId}/end`);
+      setSession(null);
+      setSessionRemaining(0);
+      setSessionExpired(false);
+      setSessions((current) => current.map((item) => item._id === sessionId ? { ...item, isActive: false } : item));
+      setActiveTool("");
     } catch (err) {
       setError(getFriendlyErrorMessage(err, "Unable to end the session."));
+      if (err.response?.status === 404 || /expired|inactive/i.test(err.response?.data?.message || "")) {
+        setSession(null);
+        setSessionRemaining(0);
+        setSessionExpired(true);
+      }
     } finally {
       setBusyAction("");
     }
@@ -1047,56 +1210,43 @@ function ProfessorPortal({ user }) {
     <section>
       <div className="page-heading">
         <div><p className="eyebrow">COURSE MANAGEMENT</p><h1>Welcome, {user.fullName}</h1><p>Manage your courses, students and attendance.</p></div>
+        <SidebarMenuButton onClick={() => setMobileSidebarOpen(true)} />
       </div>
       <ErrorPopup message={error} onClose={() => setError("")} />
       {notice && <p className="notice" role="status">{notice}</p>}
-      <div className="portal-layout">
-        <aside className="card portal-sidebar">
-          <div className="sidebar-heading"><h2>Your courses</h2><span className="course-count">{courses.length}</span></div>
+      <div className={`portal-layout ${sidebarExpanded ? "" : "sidebar-collapsed"}`}>
+        <PortalSidebar
+          expanded={sidebarExpanded}
+          onToggleExpanded={() => setSidebarExpanded((value) => !value)}
+          mobileOpen={mobileSidebarOpen}
+          onCloseMobile={() => setMobileSidebarOpen(false)}
+        >
+          <div className="sidebar-heading"><h2><span className="sidebar-label">Your courses</span></h2><span className="course-count">{courses.length}</span></div>
           {courses.map((course) => (
-            <button type="button" key={course} className={`portal-nav-item ${course === courseName ? "selected" : ""}`} onClick={() => selectCourse(course)}>
-              <span>{course}</span>
+            <button type="button" key={course} title={course} className={`portal-nav-item ${course === courseName ? "selected" : ""}`} onClick={() => selectCourse(course)}>
+              <span className="sidebar-icon">{course.charAt(0).toUpperCase()}</span><span className="sidebar-label">{course}</span>
             </button>
           ))}
-          <form className="sidebar-add-form" onSubmit={addCourse}>
-            <label htmlFor="new-course">Add a course</label>
-            <input id="new-course" value={newCourse} onChange={(event) => setNewCourse(event.target.value)} placeholder="Course name" required />
-            <button type="submit" disabled={Boolean(busyAction)}>{busyAction === "Adding course..." ? "Adding..." : "Add Course"}</button>
-          </form>
-        </aside>
+          <button className="sidebar-action" type="button" title="Add a course" onClick={() => { setActiveTool("add-course"); setMobileSidebarOpen(false); }}>
+            <span className="sidebar-icon">+</span><span className="sidebar-label">Add a course</span>
+          </button>
+          <div className="sidebar-divider" />
+          <button className="sidebar-action" type="button" title="Attendance session QR" disabled={!courseName} onClick={() => { setActiveTool("session"); setMobileSidebarOpen(false); }}>
+            <span className="sidebar-icon">▦</span><span className="sidebar-label">Attendance QR</span>
+          </button>
+          <button className="sidebar-action" type="button" title="Student Registration QR" disabled={!sessions.length} onClick={openRegistrationQr}>
+            <span className="sidebar-icon">⌗</span><span className="sidebar-label">Student Registration QR</span>
+          </button>
+          <button className="sidebar-action" type="button" title="Recent sessions" disabled={!courseName} onClick={() => { setActiveTool("recent-sessions"); setMobileSidebarOpen(false); }}>
+            <span className="sidebar-icon">◷</span><span className="sidebar-label">Recent sessions</span>
+          </button>
+        </PortalSidebar>
         <div className="portal-main">
           <div className="stats-grid course-stats">
             <div><strong>{stats?.studentCount || 0}</strong><span>Students</span></div>
             <div><strong>{stats?.sessionCount || 0}</strong><span>Sessions</span></div>
             <div><strong>{stats?.attendanceCount || 0}</strong><span>Records</span></div>
             <div><strong>{stats?.presentCount || 0}</strong><span>Present</span></div>
-          </div>
-          <div className="grid">
-            <div className="card">
-              <h2>Class attendance session</h2>
-              <form onSubmit={createSession}>
-                <label>Validity (minutes)<input type="number" min="1" max="180" value={minutes} onChange={(event) => setMinutes(event.target.value)} required /></label>
-                <button type="submit" disabled={!courseName || Boolean(busyAction)}>{busyAction === "Creating attendance QR..." ? "Generating..." : "Generate Attendance QR"}</button>
-              </form>
-              {session && <div className="qr-box">
-                <p className="qr-session-title">{courseName}</p>
-                <div className="qr-code-card"><QRCodeSVG value={session.qrUrl} size={180} /></div>
-                <p className="muted">Students use this QR to join and check in while the session is active.</p>
-                <p className="muted">Expires: {new Date(session.expiresAt).toLocaleString()}</p>
-                {session.isActive !== false && <button className="danger" disabled={Boolean(busyAction)} onClick={endSession}>{busyAction === "Ending session..." ? "Ending..." : "End Session"}</button>}
-              </div>}
-            </div>
-            <div className="card">
-              <h2>Student enrollment QR</h2>
-              <label>Course session
-                <select value={inviteSessionId} onChange={(event) => setInviteSessionId(event.target.value)} disabled={!sessions.length}>
-                  {!sessions.length && <option value="">Create a class session first</option>}
-                  {sessions.map((item) => <option key={item._id} value={item._id}>{item.title}</option>)}
-                </select>
-              </label>
-              <button onClick={createInvite} disabled={!sessions.length || Boolean(busyAction)}>{busyAction === "Generating enrollment QR..." ? "Generating..." : "Generate Enrollment QR"}</button>
-              {invite && <div className="qr-box"><div className="qr-code-card"><QRCodeSVG value={invite.url} size={180} /></div><p>{invite.courseName}</p><p className="muted">Expires: {new Date(invite.expiresAt).toLocaleString()}</p></div>}
-            </div>
           </div>
           <div className="card">
             <div className="section-heading"><h2>{courseName || "Select a course"} students</h2><p>Choose a student to view their details and course attendance.</p></div>
@@ -1113,15 +1263,50 @@ function ProfessorPortal({ user }) {
               </tbody>
             </table></div>
           </div>
-          <div className="card">
-            <h2>Recent sessions</h2>
-            <div className="table-wrap"><table><thead><tr><th>Course</th><th>Created</th><th>Expires</th><th>Status</th></tr></thead>
-              <tbody>{sessions.map((item) => <tr key={item._id}><td>{item.title}</td><td>{new Date(item.createdAt).toLocaleString()}</td><td>{new Date(item.expiresAt).toLocaleString()}</td><td><span className={`session-status ${item.isActive ? "active" : "ended"}`}>{item.isActive ? "Active" : "Ended"}</span></td></tr>)}
-                {!sessions.length && <tr><td colSpan="4" className="table-message">No sessions created for this course yet.</td></tr>}</tbody>
-            </table></div>
-          </div>
         </div>
       </div>
+      {activeTool === "add-course" && <PopupModal title="Add a course" onClose={() => setActiveTool("")}>
+        <form className="sidebar-add-form" onSubmit={addCourse}>
+          <label htmlFor="new-course">Course name</label>
+          <input id="new-course" value={newCourse} onChange={(event) => setNewCourse(event.target.value)} placeholder="Course name" required />
+          <button type="submit" disabled={Boolean(busyAction)}>{busyAction === "Adding course..." ? "Adding..." : "Add Course"}</button>
+        </form>
+      </PopupModal>}
+      {activeTool === "session" && <PopupModal title={`${courseName} attendance session`} onClose={() => setActiveTool("")}>
+        {session && <div className="qr-box">
+          <p className="qr-session-title">{courseName}</p>
+          <div className="qr-code-card"><QRCodeSVG value={session.qrUrl} size={180} /></div>
+          <p className="muted">Students scan this active QR to check in.</p>
+          <p className="qr-countdown-label">Time remaining</p>
+          <p className="qr-countdown">{Math.floor(sessionRemaining / 60)}:{String(sessionRemaining % 60).padStart(2, "0")}</p>
+          <p className="muted">Expires: {new Date(session.expiresAt).toLocaleString()}</p>
+          <button className="danger" type="button" disabled={Boolean(busyAction)} onClick={endSession}>{busyAction === "Ending session..." ? "Ending..." : "End Session"}</button>
+        </div>}
+        {sessionExpired && <p className="notice" role="status">This QR session has expired and is no longer active.</p>}
+        <form onSubmit={createSession}>
+          <label>Validity (minutes)<input type="number" min="1" max="180" value={minutes} onChange={(event) => setMinutes(event.target.value)} required /></label>
+          <button type="submit" disabled={!courseName || Boolean(busyAction)}>{busyAction === "Creating attendance QR..." ? "Generating..." : "Generate Attendance QR"}</button>
+        </form>
+      </PopupModal>}
+      {activeTool === "registration" && <PopupModal title="Student Registration QR" onClose={() => setActiveTool("")}>
+        <p>Students scan this QR to register and join {courseName}.</p>
+        <label>Course session
+          <select value={inviteSessionId} onChange={(event) => setInviteSessionId(event.target.value)} disabled={!sessions.length || Boolean(busyAction)}>
+            {sessions.map((item) => <option key={item._id} value={item._id}>{item.title}</option>)}
+          </select>
+        </label>
+        {invite && <div className="qr-box"><div className="qr-code-card"><QRCodeSVG value={invite.url} size={180} /></div><p>{invite.courseName}</p><p className="muted">Expires: {new Date(invite.expiresAt).toLocaleString()}</p></div>}
+        <button type="button" disabled={!sessions.length || Boolean(busyAction)} onClick={createInvite}>{busyAction === "Generating enrollment QR..." ? "Generating..." : invite ? "Generate New Registration QR" : "Generate Registration QR"}</button>
+      </PopupModal>}
+      {activeTool === "recent-sessions" && <PopupModal title={`${courseName} recent sessions`} onClose={() => setActiveTool("")}>
+        <div className="table-wrap"><table><thead><tr><th>Course</th><th>Created</th><th>Expires</th><th>Status</th></tr></thead>
+          <tbody>{sessions.map((item) => {
+            const active = item.isActive;
+            return <tr key={item._id}><td>{item.title}</td><td>{new Date(item.createdAt).toLocaleString()}</td><td>{new Date(item.expiresAt).toLocaleString()}</td><td><span className={`session-status ${active ? "active" : "ended"}`}>{active ? "Active" : "Ended"}</span></td></tr>;
+          })}
+            {!sessions.length && <tr><td colSpan="4" className="table-message">No sessions created for this course yet.</td></tr>}</tbody>
+        </table></div>
+      </PopupModal>}
       <StudentDetailModal student={selected} history={history} loading={historyLoading} courseName={courseName} session={session} actionDisabled={Boolean(busyAction) || historyLoading} onClose={() => setSelected(null)} onMark={markAttendance} />
       <LoadingOverlay
         active={loading || historyLoading || Boolean(busyAction)}
