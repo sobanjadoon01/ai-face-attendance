@@ -9,6 +9,7 @@ const isLocalApiUrl = /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?\/?$/i.test(co
 const API_URL = import.meta.env.PROD && (!configuredApiUrl || isLocalApiUrl)
   ? "https://face-attendence-system-m51y.onrender.com"
   : configuredApiUrl || "http://localhost:5000";
+const AUTH_INVALID_EVENT = "faceattend:auth-invalid";
 const assetUrl = (value) => {
   if (!value) return "";
   try {
@@ -18,11 +19,51 @@ const assetUrl = (value) => {
   }
 };
 
+function getTokenExpiry(token) {
+  try {
+    const encodedPayload = token.split(".")[1];
+    if (!encodedPayload) return null;
+    const normalizedPayload = encodedPayload.replace(/-/g, "+").replace(/_/g, "/");
+    const payload = JSON.parse(atob(normalizedPayload.padEnd(Math.ceil(normalizedPayload.length / 4) * 4, "=")));
+    return Number.isFinite(payload.exp) ? payload.exp * 1000 : null;
+  } catch {
+    return null;
+  }
+}
+
+function hasValidTokenExpiry(token) {
+  const expiry = getTokenExpiry(token);
+  return expiry !== null && expiry > Date.now();
+}
+
+function isAuthEntryRequest(url) {
+  return /\/api\/auth\/(?:login|register)(?:\?|$)/.test(url || "");
+}
+
 const api = axios.create({ baseURL: API_URL });
 api.interceptors.request.use((config) => {
   const token = localStorage.getItem("token");
-  if (token) config.headers.Authorization = `Bearer ${token}`;
+  if (token && !isAuthEntryRequest(config.url)) {
+    if (!hasValidTokenExpiry(token)) {
+      window.dispatchEvent(new Event(AUTH_INVALID_EVENT));
+      return Promise.reject(new Error("Authentication required"));
+    }
+    config.headers.Authorization = `Bearer ${token}`;
+    config._authToken = token;
+  }
   return config;
+});
+api.interceptors.response.use((response) => response, (error) => {
+  const status = error.response?.status;
+  const isLocationRejection = error.config?.url?.includes("/api/qr/verify-location");
+  if (
+    error.config?._authToken
+    && error.config._authToken === localStorage.getItem("token")
+    && (status === 401 || (status === 403 && !isLocationRejection))
+  ) {
+    window.dispatchEvent(new Event(AUTH_INVALID_EVENT));
+  }
+  return Promise.reject(error);
 });
 
 function getLocationErrorMessage(error) {
@@ -60,20 +101,68 @@ async function verifySessionLocation(qrToken) {
 }
 
 function useAuth() {
-  const [user, setUser] = useState(() => JSON.parse(localStorage.getItem("user") || "null"));
-  const [loading, setLoading] = useState(false);
+  const navigate = useNavigate();
+  const [user, setUser] = useState(null);
+  const [loading, setLoading] = useState(() => Boolean(localStorage.getItem("token")));
 
-  function saveAuth(data) {
+  const saveAuth = useCallback((data) => {
     localStorage.setItem("token", data.token);
     localStorage.setItem("user", JSON.stringify(data.user));
     setUser(data.user);
-  }
+    setLoading(false);
+  }, []);
 
-  function logout() {
+  const logout = useCallback(() => {
     localStorage.removeItem("token");
     localStorage.removeItem("user");
     setUser(null);
-  }
+    setLoading(false);
+    if (window.location.pathname !== "/login") navigate("/login", { replace: true });
+  }, [navigate]);
+
+  useEffect(() => {
+    window.addEventListener(AUTH_INVALID_EVENT, logout);
+    return () => window.removeEventListener(AUTH_INVALID_EVENT, logout);
+  }, [logout]);
+
+  useEffect(() => {
+    const token = localStorage.getItem("token");
+    const expiry = token ? getTokenExpiry(token) : null;
+    if (expiry === null) return undefined;
+    const timer = window.setTimeout(logout, Math.max(expiry - Date.now(), 0));
+    return () => window.clearTimeout(timer);
+  }, [user, logout]);
+
+  useEffect(() => {
+    const token = localStorage.getItem("token");
+    if (!token) {
+      localStorage.removeItem("user");
+      return undefined;
+    }
+
+    let active = true;
+    api.get("/api/auth/me")
+      .then(({ data }) => {
+        if (!active || localStorage.getItem("token") !== token) return;
+        if (!data.user) {
+          logout();
+          return;
+        }
+        localStorage.setItem("user", JSON.stringify(data.user));
+        setUser(data.user);
+      })
+      .catch((error) => {
+        if (!active || localStorage.getItem("token") !== token) return;
+        localStorage.removeItem("user");
+        const status = error.response?.status;
+        if (status === 401 || status === 403 || !hasValidTokenExpiry(token)) logout();
+      })
+      .finally(() => {
+        if (active) setLoading(false);
+      });
+
+    return () => { active = false; };
+  }, [logout]);
 
   return { user, loading, setLoading, saveAuth, logout };
 }
@@ -218,7 +307,8 @@ function Register() {
   );
 }
 
-function Protected({ user, role, children }) {
+function Protected({ user, loading, role, children }) {
+  if (loading) return null;
   if (!user) return <Navigate to="/login" replace />;
   if (role && user.role !== role) return <Navigate to={user.role === "admin" ? "/admin" : "/student"} replace />;
   return children;
@@ -437,7 +527,7 @@ function AttendanceStatus({ status }) {
   return <span className={`status ${status.toLowerCase()}`}>{status}</span>;
 }
 
-function QRCheckin({ user }) {
+function QRCheckin({ user, authLoading }) {
   const [search] = useSearchParams();
   const token = search.get("token");
   const [message, setMessage] = useState("");
@@ -446,11 +536,12 @@ function QRCheckin({ user }) {
   const automaticCheckinToken = useRef("");
 
   useEffect(() => {
+    if (authLoading) return;
     if (!user) {
       const redirect = `/qr-checkin?token=${encodeURIComponent(token || "")}`;
       localStorage.setItem("redirect", redirect);
     }
-  }, [user, token]);
+  }, [authLoading, user, token]);
 
   const verify = useCallback(async () => {
     setLoading(true); setError(""); setMessage("");
@@ -465,12 +556,13 @@ function QRCheckin({ user }) {
   }, [token]);
 
   useEffect(() => {
-    if (!user) return;
+    if (authLoading || !user) return;
     if (!token || automaticCheckinToken.current === token) return;
     automaticCheckinToken.current = token;
     verify();
-  }, [user, token, verify]);
+  }, [authLoading, user, token, verify]);
 
+  if (authLoading) return null;
   if (!user) return <Navigate to={`/login?redirect=${encodeURIComponent(`/qr-checkin?token=${token || ""}`)}`} replace />;
 
   return (
@@ -645,17 +737,15 @@ function AdminPortal({ user }) {
 
 function App() {
   const auth = useAuth();
-  const navigate = useNavigate();
-  function logout() { auth.logout(); navigate("/login"); }
   return (
-    <Layout user={auth.user} logout={logout}>
+    <Layout user={auth.user} logout={auth.logout}>
       <Routes>
-        <Route path="/" element={<Navigate to={auth.user ? (auth.user.role === "admin" ? "/admin" : "/student") : "/login"} replace />} />
+        <Route path="/" element={auth.loading ? null : <Navigate to={auth.user ? (auth.user.role === "admin" ? "/admin" : "/student") : "/login"} replace />} />
         <Route path="/login" element={<Login auth={auth} />} />
         <Route path="/register" element={<Register />} />
-        <Route path="/student" element={<Protected user={auth.user} role="student"><StudentAttendance user={auth.user} /></Protected>} />
-        <Route path="/admin" element={<Protected user={auth.user} role="admin"><AdminPortal user={auth.user} /></Protected>} />
-        <Route path="/qr-checkin" element={<QRCheckin user={auth.user} />} />
+        <Route path="/student" element={<Protected user={auth.user} loading={auth.loading} role="student"><StudentAttendance user={auth.user} /></Protected>} />
+        <Route path="/admin" element={<Protected user={auth.user} loading={auth.loading} role="admin"><AdminPortal user={auth.user} /></Protected>} />
+        <Route path="/qr-checkin" element={<QRCheckin user={auth.user} authLoading={auth.loading} />} />
       </Routes>
     </Layout>
   );
