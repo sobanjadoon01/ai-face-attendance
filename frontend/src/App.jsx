@@ -99,10 +99,13 @@ api.interceptors.request.use((config) => {
 api.interceptors.response.use((response) => response, (error) => {
   const status = error.response?.status;
   const isLocationRejection = error.config?.url?.includes("/api/qr/verify-location");
+  const isAdminCodeRejection = ["/api/admin/accounts", "/api/invites"]
+    .some((path) => error.config?.url?.includes(path))
+    && /invalid admin secret code/i.test(error.response?.data?.message || "");
   if (
     error.config?._authToken
     && error.config._authToken === localStorage.getItem("token")
-    && (status === 401 || (status === 403 && !isLocationRejection))
+    && (status === 401 || (status === 403 && !isLocationRejection && !isAdminCodeRejection))
   ) {
     window.dispatchEvent(new Event(AUTH_INVALID_EVENT));
   }
@@ -655,8 +658,12 @@ function AdminPortal({ user }) {
   const [qr, setQr] = useState(null);
   const [enrollment, setEnrollment] = useState(null);
   const [inviteSessionId, setInviteSessionId] = useState("");
+  const [inviteAdminCode, setInviteAdminCode] = useState("");
   const [remaining, setRemaining] = useState("");
   const [error, setError] = useState("");
+  const [accountForm, setAccountForm] = useState({ fullName: "", email: "", password: "", adminCode: "" });
+  const [accountMessage, setAccountMessage] = useState("");
+  const [accountSaving, setAccountSaving] = useState(false);
 
   const loading = !error && (students === null || sessions === null);
 
@@ -701,10 +708,35 @@ function AdminPortal({ user }) {
       setError("Create a class session before generating an enrollment QR.");
       return;
     }
+    if (!inviteAdminCode) {
+      setError("Enter the admin code to generate an enrollment QR.");
+      return;
+    }
     try {
-      const { data } = await api.post("/api/invites", { validityMinutes: 60, sessionId });
+      const { data } = await api.post("/api/invites", { validityMinutes: 60, sessionId, adminCode: inviteAdminCode });
       setEnrollment(data);
-    } catch (err) { setError(getFriendlyErrorMessage(err, "Unable to create enrollment QR.")); }
+    } catch (err) {
+      setError(getFriendlyErrorMessage(err, "Unable to create enrollment QR."));
+    } finally {
+      setInviteAdminCode("");
+    }
+  }
+
+  async function createAdminAccount(event) {
+    event.preventDefault();
+    setError("");
+    setAccountMessage("");
+    setAccountSaving(true);
+    try {
+      await api.post("/api/admin/accounts", accountForm);
+      setAccountMessage("Account created. The new account can now sign in.");
+      setAccountForm({ fullName: "", email: "", password: "", adminCode: "" });
+    } catch (err) {
+      setError(getFriendlyErrorMessage(err, "Unable to create the account."));
+    } finally {
+      setAccountForm((current) => ({ ...current, password: "", adminCode: "" }));
+      setAccountSaving(false);
+    }
   }
 
   async function openStudent(student) {
@@ -780,8 +812,21 @@ function AdminPortal({ user }) {
               ))}
             </select>
           </label>
-          <button onClick={createInvite} disabled={!sessions?.length}>Generate Student Enrollment QR</button>
+          <label>Admin Code<input type="password" autoComplete="off" value={inviteAdminCode} onChange={(event) => setInviteAdminCode(event.target.value)} required /></label>
+          <button onClick={createInvite} disabled={!sessions?.length || !inviteAdminCode}>Generate Student Enrollment QR</button>
           {enrollment && <div className="qr-box"><div className="qr-code-card"><QRCodeSVG value={enrollment.url} size={180} /></div><p>{enrollment.courseName}</p><p><a href={enrollment.url} target="_blank" rel="noreferrer">Open enrollment link</a></p></div>}
+        </div>
+        <div className="card">
+          <h2>Create administrator account</h2>
+          <p className="muted">Requires the configured account code. Student accounts continue to join through course enrollment QR codes.</p>
+          <form onSubmit={createAdminAccount}>
+            <label>Full name<input value={accountForm.fullName} onChange={(event) => setAccountForm({ ...accountForm, fullName: event.target.value })} required /></label>
+            <label>Email<input type="email" value={accountForm.email} onChange={(event) => setAccountForm({ ...accountForm, email: event.target.value })} required /></label>
+            <label>Password<input type="password" minLength="6" autoComplete="new-password" value={accountForm.password} onChange={(event) => setAccountForm({ ...accountForm, password: event.target.value })} required /></label>
+            <label>Admin Code<input type="password" autoComplete="off" value={accountForm.adminCode} onChange={(event) => setAccountForm({ ...accountForm, adminCode: event.target.value })} required /></label>
+            <button type="submit" disabled={accountSaving}>{accountSaving ? "Creating..." : "Create account"}</button>
+          </form>
+          {accountMessage && <p className="notice" role="status">{accountMessage}</p>}
         </div>
         <div className="card">
           <h2>Class Attendance QR</h2>

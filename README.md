@@ -78,7 +78,7 @@ Attendance snapshots under `/uploads/attendance/...` still use the existing loca
 
 ## Testing
 
-1. Provision the first Admin account once by calling `/api/auth/register` with `role: "admin"` and the secret code from `backend/.env`. This bootstrap is disabled after an active Admin exists; subsequent account creation is invite-only.
+1. Provision the first Admin account once by calling `/api/auth/register` with `role: "admin"` and the secret code from `backend/.env`. This bootstrap is disabled after an active Admin exists. In the authenticated Admin portal, the same code is required to create additional administrator accounts and to generate student enrollment QR codes; student accounts remain enrollment-QR-only.
 2. In the Admin portal, create a class session, choose it under **Enrollment QR**, then generate the student enrollment QR.
 3. Open that enrollment QR on a student device and register with a clear front-facing photo. The student is automatically joined to the selected professor/course.
 4. Generate a class Attendance QR with a validity duration. The QR identifies the professor and course session.

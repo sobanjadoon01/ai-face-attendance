@@ -64,6 +64,14 @@ function signToken(user) {
   return jwt.sign({ sub: user._id, role: user.role }, process.env.JWT_SECRET, { expiresIn: "7d" });
 }
 
+function verifyAdminCode(code) {
+  const configuredCode = process.env.ADMIN_SECRET_CODE;
+  if (typeof code !== "string" || typeof configuredCode !== "string" || !configuredCode) return false;
+  const supplied = Buffer.from(code);
+  const expected = Buffer.from(configuredCode);
+  return supplied.length === expected.length && crypto.timingSafeEqual(supplied, expected);
+}
+
 function publicUser(user) {
   return {
     id: user._id, fullName: user.fullName, studentId: user.studentId,
@@ -90,7 +98,7 @@ app.post("/api/auth/register", faceUpload.single("faceImage"), async (req, res) 
       if (await User.exists({ role: "admin", isActive: true })) {
         return res.status(403).json({ message: "Admin account setup is disabled" });
       }
-      if (!process.env.ADMIN_SECRET_CODE || adminSecretCode !== process.env.ADMIN_SECRET_CODE) {
+      if (!verifyAdminCode(adminSecretCode)) {
         return res.status(403).json({ message: "Invalid admin secret code" });
       }
     }
@@ -174,7 +182,37 @@ app.post("/api/auth/login", async (req, res) => {
 
 app.get("/api/auth/me", auth, (req, res) => res.json({ user: publicUser(req.user) }));
 
+app.post("/api/admin/accounts", auth, requireRole("admin"), async (req, res) => {
+  try {
+    const { fullName, email, password, adminCode } = req.body;
+    if (!verifyAdminCode(adminCode)) {
+      return res.status(403).json({ message: "Invalid admin secret code" });
+    }
+    const normalizedEmail = String(email || "").trim().toLowerCase();
+    const normalizedName = String(fullName || "").trim();
+    if (!normalizedName || !normalizedEmail || typeof password !== "string" || password.length < 6) {
+      return res.status(400).json({ message: "Full name, email and a password of at least 6 characters are required" });
+    }
+    if (await User.exists({ email: normalizedEmail })) {
+      return res.status(409).json({ message: "Email is already registered" });
+    }
+    await User.create({
+      fullName: normalizedName,
+      email: normalizedEmail,
+      passwordHash: await bcrypt.hash(password, 12),
+      role: "admin"
+    });
+    res.status(201).json({ message: "Account created" });
+  } catch (error) {
+    if (error.code === 11000) return res.status(409).json({ message: "Email is already registered" });
+    res.status(500).json({ message: error.message });
+  }
+});
+
 app.post("/api/invites", auth, requireRole("admin"), async (req, res) => {
+  if (!verifyAdminCode(req.body.adminCode)) {
+    return res.status(403).json({ message: "Invalid admin secret code" });
+  }
   const session = await Session.findOne({
     _id: req.body.sessionId,
     createdBy: req.user._id
