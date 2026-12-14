@@ -90,20 +90,14 @@ function faceDetectImage(imagePath) {
 
 app.post("/api/auth/register", faceUpload.single("faceImage"), async (req, res) => {
   try {
-    const { role = "student", adminSecretCode, invite, fullName, studentId, department, field, semester, email, phone, password } = req.body;
-    if (!["student", "admin"].includes(role)) return res.status(400).json({ message: "Invalid role" });
-    if (role === "admin") {
-      if (!process.env.ADMIN_SECRET_CODE || adminSecretCode !== process.env.ADMIN_SECRET_CODE) {
-        return res.status(403).json({ message: "Invalid admin secret code" });
-      }
-    }
+    const { role = "student", invite, fullName, studentId, department, field, semester, email, phone, password } = req.body;
+    if (role !== "student") return res.status(403).json({ message: "Account creation through this route is disabled" });
     if (role === "student") {
-      if (invite) {
-        const validInvite = await EnrollmentInvite.findOne({
-          inviteToken: invite, isActive: true, expiresAt: { $gt: new Date() }
-        });
-        if (!validInvite) return res.status(400).json({ message: "Enrollment invite is invalid or expired" });
-      }
+      if (!invite) return res.status(403).json({ message: "A professor enrollment QR is required to create a student account" });
+      const validInvite = await EnrollmentInvite.findOne({
+        inviteToken: invite, isActive: true, expiresAt: { $gt: new Date() }
+      });
+      if (!validInvite) return res.status(400).json({ message: "Enrollment invite is invalid or expired" });
       if (!studentId || !req.file) return res.status(400).json({ message: "Student ID and face photo are required" });
       const detected = faceDetectImage(req.file.path);
       if (!detected.ok) return res.status(400).json({ message: detected.message });
@@ -327,7 +321,7 @@ app.post("/api/attendance/ai-mark", serviceAuth, attendanceUpload.single("snapsh
 app.get("/api/health", (_req, res) => res.json({ ok: true }));
 
 async function start() {
-  const requiredKeys = ["MONGO_URL", "JWT_SECRET", "ADMIN_SECRET_CODE", "SERVICE_API_KEY"];
+  const requiredKeys = ["MONGO_URL", "JWT_SECRET", "SERVICE_API_KEY"];
   const missingKeys = requiredKeys.filter((key) => !process.env[key] || process.env[key].trim() === "");
   if (missingKeys.length) {
     throw new Error(`Missing required environment settings: ${missingKeys.join(", ")}`);

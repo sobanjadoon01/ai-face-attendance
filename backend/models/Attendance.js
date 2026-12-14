@@ -6,7 +6,7 @@ const schema = new mongoose.Schema({
   date: { type: String, required: true },
   time: { type: String, required: true },
   status: { type: String, enum: ["Present", "Absent", "Leave"], required: true },
-  markedBy: { type: String, enum: ["ai_system", "admin"], required: true },
+  markedBy: { type: String, enum: ["ai_system", "admin", "professor"], required: true },
   capturedImageUrl: { type: String, default: "" },
   location: {
     lat: Number,

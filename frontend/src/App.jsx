@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { BrowserRouter, Link, Navigate, Route, Routes, useLocation, useNavigate, useParams, useSearchParams } from "react-router-dom";
+import { BrowserRouter, Link, Navigate, Route, Routes, useLocation, useNavigate, useSearchParams } from "react-router-dom";
 import axios from "axios";
 import { QRCodeSVG } from "qrcode.react";
 import BrandLogo from "./components/BrandLogo.jsx";
@@ -42,9 +42,6 @@ function getFriendlyErrorMessage(error, fallback = "Something went wrong. Please
 
   if (status === 403 && /outside the campus/i.test(message || "")) {
     return "You are out of the university campus. Check in while you are on campus.";
-  }
-  if (status === 403 && /invalid admin secret code/i.test(message || "")) {
-    return "Admin secret code is incorrect.";
   }
   if (status === 403 && /professor enrollment qr/i.test(message || "")) {
     return "A valid professor enrollment QR is required to create a student account.";
@@ -99,13 +96,10 @@ api.interceptors.request.use((config) => {
 api.interceptors.response.use((response) => response, (error) => {
   const status = error.response?.status;
   const isLocationRejection = error.config?.url?.includes("/api/qr/verify-location");
-  const isAdminCodeRejection = ["/api/admin/accounts", "/api/invites"]
-    .some((path) => error.config?.url?.includes(path))
-    && /invalid admin secret code/i.test(error.response?.data?.message || "");
   if (
     error.config?._authToken
     && error.config._authToken === localStorage.getItem("token")
-    && (status === 401 || (status === 403 && !isLocationRejection && !isAdminCodeRejection))
+    && (status === 401 || (status === 403 && !isLocationRejection))
   ) {
     window.dispatchEvent(new Event(AUTH_INVALID_EVENT));
   }
@@ -238,6 +232,12 @@ function useAuth() {
   return { user, loading, setLoading, saveAuth, logout, error, clearError };
 }
 
+function portalForRole(role) {
+  if (role === "admin") return "/admin";
+  if (role === "professor") return "/professor";
+  return "/student";
+}
+
 function Layout({ user, logout, children }) {
   const location = useLocation();
   const showUserNav = !["/login", "/register"].includes(location.pathname);
@@ -247,7 +247,11 @@ function Layout({ user, logout, children }) {
         <Link className="brand" to="/"><BrandLogo /><span>FaceAttend</span></Link>
         {user && showUserNav && (
           <nav>
-            {user.role === "admin" ? <Link to="/admin">Admin Portal</Link> : <Link to="/student">My Attendance</Link>}
+            {user.role === "admin"
+              ? <Link to="/admin">Portal</Link>
+              : user.role === "professor"
+                ? <Link to="/professor">Portal</Link>
+                : <Link to="/student">My Attendance</Link>}
             <span className="user-name">{user.fullName}</span>
             <button className="logout-button" onClick={() => logout()}>Logout</button>
           </nav>
@@ -271,7 +275,7 @@ function Login({ auth }) {
     try {
       const { data } = await api.post("/api/auth/login", form);
       auth.saveAuth(data);
-      const redirect = localStorage.getItem("redirect") || (data.user.role === "admin" ? "/admin" : "/student");
+      const redirect = localStorage.getItem("redirect") || portalForRole(data.user.role);
       localStorage.removeItem("redirect");
       navigate(search.get("redirect") || redirect, { replace: true });
     } catch (err) {
@@ -370,7 +374,7 @@ function Register() {
 function Protected({ user, loading, role, children }) {
   if (loading) return null;
   if (!user) return <Navigate to="/login" replace />;
-  if (role && user.role !== role) return <Navigate to={user.role === "admin" ? "/admin" : "/student"} replace />;
+  if (role && user.role !== role) return <Navigate to={portalForRole(user.role)} replace />;
   return children;
 }
 
@@ -598,7 +602,7 @@ function QRCheckin({ user, authLoading }) {
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
   const [missingTokenDismissed, setMissingTokenDismissed] = useState(false);
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(Boolean(courseName));
   const automaticCheckinToken = useRef("");
 
   useEffect(() => {
@@ -648,94 +652,293 @@ function QRCheckin({ user, authLoading }) {
 }
 
 function AdminPortal({ user }) {
-  const [students, setStudents] = useState(null);
+  const [professors, setProfessors] = useState(null);
+  const [selectedId, setSelectedId] = useState("");
+  const [form, setForm] = useState({ fullName: "", phone: "", email: "", courses: "", password: "" });
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
+  const [createdCredentials, setCreatedCredentials] = useState(null);
+  const selected = (professors || []).find((professor) => professor._id === selectedId);
+
+  const loadProfessors = useCallback(async () => {
+    const { data } = await api.get("/api/admin/professors");
+    setProfessors(data);
+    setSelectedId((current) => data.some((professor) => professor._id === current)
+      ? current
+      : data[0]?._id || "");
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    api.get("/api/admin/professors")
+      .then(({ data }) => {
+        if (!active) return;
+        setProfessors(data);
+        setSelectedId(data[0]?._id || "");
+      })
+      .catch((err) => {
+        if (active) setError(getFriendlyErrorMessage(err, "Unable to load professor accounts."));
+      });
+    return () => { active = false; };
+  }, []);
+
+  function generatePassword() {
+    const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!@#$%";
+    const randomValues = crypto.getRandomValues(new Uint32Array(10));
+    const password = Array.from(randomValues, (value) => alphabet[value % alphabet.length]).join("");
+    setForm((current) => ({ ...current, password }));
+    setNotice("");
+  }
+
+  async function copyPassword() {
+    if (!form.password) return;
+    try {
+      await navigator.clipboard.writeText(form.password);
+      setNotice("Generated password copied. Share it securely with the professor.");
+    } catch {
+      setError("Clipboard access is unavailable. Select and copy the password manually.");
+    }
+  }
+
+  async function createProfessor(event) {
+    event.preventDefault();
+    setError("");
+    setNotice("");
+    setCreatedCredentials(null);
+    setSaving(true);
+    try {
+      const courses = form.courses.split(/[,\n]/).map((course) => course.trim()).filter(Boolean);
+      const generatedPassword = form.password;
+      const { data } = await api.post("/api/admin/professors", { ...form, courses });
+      setProfessors((current) => [data, ...(current || []).filter((professor) => professor._id !== data._id)]);
+      setSelectedId(data._id);
+      setForm({ fullName: "", phone: "", email: "", courses: "", password: "" });
+      setCreatedCredentials({ email: data.email, password: generatedPassword });
+      setNotice("Professor account created. Share this generated password securely.");
+      loadProfessors().catch((err) => setError(getFriendlyErrorMessage(err, "Account created, but professor details could not be refreshed.")));
+    } catch (err) {
+      setError(getFriendlyErrorMessage(err, "Unable to create the professor account."));
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function copyCreatedPassword() {
+    try {
+      await navigator.clipboard.writeText(createdCredentials.password);
+      setNotice("Generated password copied. Share it securely with the professor.");
+    } catch {
+      setError("Clipboard access is unavailable. Select and copy the password manually.");
+    }
+  }
+
+  return (
+    <section>
+      <div className="page-heading">
+        <div><p className="eyebrow">CAMPUS MANAGEMENT</p><h1>Welcome, {user.fullName}</h1><p>Manage professor accounts and their assigned courses.</p></div>
+      </div>
+      <ErrorPopup message={error} onClose={() => setError("")} />
+      {notice && <p className="notice" role="status">{notice}</p>}
+      {createdCredentials && <div className="card created-credentials">
+        <div><strong>New professor password</strong><span>{createdCredentials.email}</span><code>{createdCredentials.password}</code></div>
+        <button type="button" className="secondary" onClick={copyCreatedPassword}>Copy Password</button>
+        <button type="button" className="secondary" onClick={() => setCreatedCredentials(null)}>Dismiss</button>
+      </div>}
+      <div className="portal-layout">
+        <aside className="card portal-sidebar">
+          <div className="sidebar-heading"><h2>Professors</h2><span className="course-count">{professors?.length || 0}</span></div>
+          {professors === null && <p className="muted">Loading accounts...</p>}
+          {(professors || []).map((professor) => (
+            <button
+              type="button"
+              className={`portal-nav-item ${selectedId === professor._id ? "selected" : ""}`}
+              key={professor._id}
+              onClick={() => setSelectedId(professor._id)}
+            >
+              <span>{professor.fullName}</span><small>{professor.courses?.length || 0} courses</small>
+            </button>
+          ))}
+          {professors?.length === 0 && <p className="muted">No professor accounts yet.</p>}
+        </aside>
+        <div className="portal-main">
+          {selected ? (
+            <div className="card">
+              <p className="eyebrow">PROFESSOR DETAILS</p>
+              <h2>{selected.fullName}</h2>
+              <div className="profile-fields">
+                <p><strong>Email</strong>{selected.email}</p>
+                <p><strong>Phone</strong>{selected.phone || "Not provided"}</p>
+              </div>
+              <h3 className="subheading">Assigned courses</h3>
+              <div className="course-chip-list">
+                {(selected.courses || []).map((course) => <span className="course-chip" key={course}>{course}</span>)}
+              </div>
+              <h3 className="subheading">Overview</h3>
+              <div className="stats-grid">
+                <div><strong>{selected.stats?.courseCount || 0}</strong><span>Courses</span></div>
+                <div><strong>{selected.stats?.studentCount || 0}</strong><span>Students</span></div>
+                <div><strong>{selected.stats?.sessionCount || 0}</strong><span>Sessions</span></div>
+                <div><strong>{selected.stats?.attendanceCount || 0}</strong><span>Records</span></div>
+              </div>
+            </div>
+          ) : (
+            <div className="card empty-state"><h2>Professor accounts</h2><p>Select an account to see its courses and activity.</p></div>
+          )}
+          <div className="card">
+            <p className="eyebrow">NEW ACCOUNT</p>
+            <h2>Create Professor</h2>
+            <form onSubmit={createProfessor}>
+              <label>Name<input value={form.fullName} onChange={(event) => setForm({ ...form, fullName: event.target.value })} required /></label>
+              <label>Phone number<input type="tel" value={form.phone} onChange={(event) => setForm({ ...form, phone: event.target.value })} required /></label>
+              <label>Email<input type="email" value={form.email} onChange={(event) => setForm({ ...form, email: event.target.value })} required /></label>
+              <label>Course name(s)<textarea rows="3" value={form.courses} onChange={(event) => setForm({ ...form, courses: event.target.value })} placeholder="Separate course names with commas or new lines" required /></label>
+              <label>Generated password<input value={form.password} readOnly autoComplete="new-password" placeholder="Generate a password before creating the account" required /></label>
+              <div className="actions">
+                <button type="button" className="secondary" onClick={generatePassword}>Auto-Generate Password</button>
+                <button type="button" className="secondary" onClick={copyPassword} disabled={!form.password}>Copy Password</button>
+              </div>
+              <button type="submit" disabled={saving || !form.password}>{saving ? "Creating..." : "Create Professor"}</button>
+            </form>
+          </div>
+        </div>
+      </div>
+    </section>
+  );
+}
+
+function StudentDetailModal({ student, history, loading, courseName, session, onClose, onMark }) {
+  if (!student) return null;
+  return (
+    <div className="modal-backdrop" role="presentation" onMouseDown={(event) => {
+      if (event.target === event.currentTarget) onClose();
+    }}>
+      <section className="student-modal card" role="dialog" aria-modal="true" aria-labelledby="student-modal-title">
+        <button className="modal-close" type="button" onClick={onClose} aria-label="Close student details">×</button>
+        <div className="student-modal-heading">
+          <div className="profile-image">
+            {student.faceImageUrl ? <img src={assetUrl(student.faceImageUrl)} alt={`${student.fullName} profile`} /> : student.fullName?.charAt(0)}
+          </div>
+          <div>
+            <p className="eyebrow">{courseName}</p>
+            <h2 id="student-modal-title">{student.fullName}</h2>
+            <p>{student.studentId} · {student.email}</p>
+            <p>{student.field || student.department || "Student"}</p>
+          </div>
+        </div>
+        {session && <div className="actions"><button onClick={() => onMark("Present")}>Mark Present</button><button className="secondary" onClick={() => onMark("Leave")}>Mark Leave</button></div>}
+        <h3 className="subheading">Attendance history</h3>
+        <div className="table-wrap">
+          <table><thead><tr><th>Date</th><th>Time</th><th>Status</th><th>Snapshot</th></tr></thead>
+            <tbody>{loading
+              ? <tr><td colSpan="4" className="table-message">Loading attendance...</td></tr>
+              : history.map((record) => (
+                <tr key={record._id}>
+                  <td>{record.date}</td><td>{record.time}</td><td><AttendanceStatus status={record.status} /></td>
+                  <td>{record.capturedImageUrl
+                    ? <a href={assetUrl(record.capturedImageUrl)} target="_blank" rel="noreferrer"><img className="thumb" src={assetUrl(record.capturedImageUrl)} alt="Attendance snapshot" /></a>
+                    : "-"}</td>
+                </tr>
+              ))}
+              {!loading && history.length === 0 && <tr><td colSpan="4" className="table-message">No attendance records for this course.</td></tr>}
+            </tbody>
+          </table>
+        </div>
+      </section>
+    </div>
+  );
+}
+
+function ProfessorPortal({ user }) {
+  const [courses, setCourses] = useState(user.courses || []);
+  const [courseName, setCourseName] = useState(user.courses?.[0] || "");
+  const [newCourse, setNewCourse] = useState("");
+  const [students, setStudents] = useState([]);
+  const [sessions, setSessions] = useState([]);
+  const [stats, setStats] = useState(null);
   const [selected, setSelected] = useState(null);
   const [history, setHistory] = useState([]);
   const [historyLoading, setHistoryLoading] = useState(false);
-  const [sessions, setSessions] = useState(null);
-  const [className, setClassName] = useState("");
+  const [session, setSession] = useState(null);
   const [minutes, setMinutes] = useState(10);
-  const [qr, setQr] = useState(null);
-  const [enrollment, setEnrollment] = useState(null);
+  const [invite, setInvite] = useState(null);
   const [inviteSessionId, setInviteSessionId] = useState("");
-  const [inviteAdminCode, setInviteAdminCode] = useState("");
-  const [remaining, setRemaining] = useState("");
   const [error, setError] = useState("");
-  const [accountForm, setAccountForm] = useState({ fullName: "", email: "", password: "", adminCode: "" });
-  const [accountMessage, setAccountMessage] = useState("");
-  const [accountSaving, setAccountSaving] = useState(false);
+  const [notice, setNotice] = useState("");
+  const [loading, setLoading] = useState(false);
 
-  const loading = !error && (students === null || sessions === null);
+  useEffect(() => {
+    if (!courseName) return undefined;
+    let active = true;
+    Promise.all([
+      api.get("/api/students", { params: { courseName } }),
+      api.get("/api/sessions", { params: { courseName } }),
+      api.get("/api/professor/stats", { params: { courseName } })
+    ]).then(([studentResponse, sessionResponse, statsResponse]) => {
+      if (!active) return;
+      setStudents(studentResponse.data);
+      setSessions(sessionResponse.data);
+      setStats(statsResponse.data);
+      setInviteSessionId(sessionResponse.data[0]?._id || "");
+    }).catch((err) => {
+      if (active) setError(getFriendlyErrorMessage(err, "Unable to load course data."));
+    }).finally(() => {
+      if (active) setLoading(false);
+    });
+    return () => { active = false; };
+  }, [courseName]);
 
-  function fetchAdminData() {
-    return Promise.all([api.get("/api/students"), api.get("/api/sessions")]);
+  function selectCourse(nextCourse) {
+    setSelected(null);
+    setSession(null);
+    setInvite(null);
+    setLoading(true);
+    setCourseName(nextCourse);
   }
 
-  useEffect(() => {
-    fetchAdminData()
-      .then(([studentRes, sessionRes]) => {
-        setStudents(studentRes.data);
-        setSessions(sessionRes.data);
-      })
-      .catch((err) => setError(getFriendlyErrorMessage(err, "Unable to load admin data.")));
-  }, [setError, setSessions, setStudents]);
-
-  useEffect(() => {
-    if (!qr?.expiresAt) {
-      setRemaining("");
-      return undefined;
+  async function addCourse(event) {
+    event.preventDefault();
+    setError("");
+    try {
+      const { data } = await api.post("/api/professor/courses", { courseName: newCourse });
+      setCourses(data.courses);
+      setLoading(true);
+      setSelected(null);
+      setSession(null);
+      setInvite(null);
+      setCourseName(newCourse.trim());
+      setNewCourse("");
+      setNotice("Course added to your account.");
+    } catch (err) {
+      setError(getFriendlyErrorMessage(err, "Unable to add course."));
     }
-    const update = () => {
-      const seconds = Math.max(0, Math.ceil((new Date(qr.expiresAt).getTime() - Date.now()) / 1000));
-      setRemaining(`${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`);
-    };
-    update();
-    const timer = window.setInterval(update, 1000);
-    return () => window.clearInterval(timer);
-  }, [qr]);
+  }
 
   async function createSession(event) {
     event.preventDefault();
+    setError("");
     try {
-      const { data } = await api.post("/api/sessions", { title: className, validityMinutes: minutes });
-      setQr(data); setSessions((items) => [data, ...(items || [])]); setClassName("");
-    } catch (err) { setError(getFriendlyErrorMessage(err, "Unable to create session.")); }
+      const { data } = await api.post("/api/sessions", { courseName, validityMinutes: minutes });
+      setSession(data);
+      setSessions((current) => [data, ...current]);
+      setInviteSessionId(data._id);
+      setNotice("");
+    } catch (err) {
+      setError(getFriendlyErrorMessage(err, "Unable to create class session."));
+    }
   }
 
   async function createInvite() {
-    const sessionId = inviteSessionId || sessions?.[0]?._id;
-    if (!sessionId) {
-      setError("Create a class session before generating an enrollment QR.");
-      return;
-    }
-    if (!inviteAdminCode) {
-      setError("Enter the admin code to generate an enrollment QR.");
+    if (!inviteSessionId) {
+      setError("Create a class session before generating a student enrollment QR.");
       return;
     }
     try {
-      const { data } = await api.post("/api/invites", { validityMinutes: 60, sessionId, adminCode: inviteAdminCode });
-      setEnrollment(data);
+      const { data } = await api.post("/api/invites", { validityMinutes: 60, sessionId: inviteSessionId });
+      setInvite(data);
+      setError("");
     } catch (err) {
       setError(getFriendlyErrorMessage(err, "Unable to create enrollment QR."));
-    } finally {
-      setInviteAdminCode("");
-    }
-  }
-
-  async function createAdminAccount(event) {
-    event.preventDefault();
-    setError("");
-    setAccountMessage("");
-    setAccountSaving(true);
-    try {
-      await api.post("/api/admin/accounts", accountForm);
-      setAccountMessage("Account created. The new account can now sign in.");
-      setAccountForm({ fullName: "", email: "", password: "", adminCode: "" });
-    } catch (err) {
-      setError(getFriendlyErrorMessage(err, "Unable to create the account."));
-    } finally {
-      setAccountForm((current) => ({ ...current, password: "", adminCode: "" }));
-      setAccountSaving(false);
     }
   }
 
@@ -744,7 +947,7 @@ function AdminPortal({ user }) {
     setHistory([]);
     setHistoryLoading(true);
     try {
-      const { data } = await api.get(`/api/students/${student._id}/attendance`);
+      const { data } = await api.get(`/api/students/${student._id}/attendance`, { params: { courseName } });
       setHistory(data);
     } catch (err) {
       setError(getFriendlyErrorMessage(err, "Unable to load student attendance."));
@@ -753,39 +956,23 @@ function AdminPortal({ user }) {
     }
   }
 
-  async function mark(sessionId, studentId, status) {
-    const remarks = status === "Leave" ? window.prompt("Leave remark (optional)") || "" : "";
+  async function markAttendance(status) {
+    if (!session?._id || !selected) return;
     try {
-      await api.put(`/api/attendance/${sessionId}/${studentId}`, { status, remarks });
-      if (selected) openStudent(selected);
-    } catch (err) {
-      setError(getFriendlyErrorMessage(err, "Unable to update attendance."));
-    }
-  }
-
-  async function markAbsent() {
-    if (!qr?._id) return setError("Generate or select a class session first.");
-    try {
-      const { data } = await api.post(`/api/attendance/mark-remaining-absent/${qr._id}`);
-      setError(""); alert(`${data.marked} absent record(s) added.`);
+      await api.put(`/api/attendance/${session._id}/${selected._id}`, { status });
+      await openStudent(selected);
+      setNotice("Attendance updated.");
     } catch (err) {
       setError(getFriendlyErrorMessage(err, "Unable to update attendance."));
     }
   }
 
   async function endSession() {
-    if (!qr?._id) return;
+    if (!session?._id) return;
     try {
-      await api.post(`/api/sessions/${qr._id}/end`);
-      setQr((current) => current ? { ...current, isActive: false } : current);
-      setStudents(null);
-      setSessions(null);
-      fetchAdminData()
-        .then(([studentRes, sessionRes]) => {
-          setStudents(studentRes.data);
-          setSessions(sessionRes.data);
-        })
-        .catch((err) => setError(getFriendlyErrorMessage(err, "Unable to load admin data.")));
+      await api.post(`/api/sessions/${session._id}/end`);
+      setSession((current) => current ? { ...current, isActive: false } : current);
+      setSessions((current) => current.map((item) => item._id === session._id ? { ...item, isActive: false } : item));
     } catch (err) {
       setError(getFriendlyErrorMessage(err, "Unable to end the session."));
     }
@@ -794,86 +981,83 @@ function AdminPortal({ user }) {
   return (
     <section>
       <div className="page-heading">
-        <div><p className="eyebrow">ADMIN DASHBOARD</p><h1>Admin Portal</h1><p>Manage student enrollment and class attendance sessions.</p></div>
+        <div><p className="eyebrow">COURSE MANAGEMENT</p><h1>Welcome, {user.fullName}</h1><p>Manage your courses, students and attendance.</p></div>
       </div>
       <ErrorPopup message={error} onClose={() => setError("")} />
-      <div className="grid">
-        <div className="card">
-          <h2>Enrollment QR</h2>
-          <label>Course
-            <select
-              value={inviteSessionId || sessions?.[0]?._id || ""}
-              onChange={(event) => setInviteSessionId(event.target.value)}
-              disabled={!sessions?.length}
-            >
-              {!sessions?.length && <option value="">Create a class session first</option>}
-              {(sessions || []).map((session) => (
-                <option key={session._id} value={session._id}>{session.className || session.title}</option>
-              ))}
-            </select>
-          </label>
-          <label>Admin Code<input type="password" autoComplete="off" value={inviteAdminCode} onChange={(event) => setInviteAdminCode(event.target.value)} required /></label>
-          <button onClick={createInvite} disabled={!sessions?.length || !inviteAdminCode}>Generate Student Enrollment QR</button>
-          {enrollment && <div className="qr-box"><div className="qr-code-card"><QRCodeSVG value={enrollment.url} size={180} /></div><p>{enrollment.courseName}</p><p><a href={enrollment.url} target="_blank" rel="noreferrer">Open enrollment link</a></p></div>}
-        </div>
-        <div className="card">
-          <h2>Create administrator account</h2>
-          <p className="muted">Requires the configured account code. Student accounts continue to join through course enrollment QR codes.</p>
-          <form onSubmit={createAdminAccount}>
-            <label>Full name<input value={accountForm.fullName} onChange={(event) => setAccountForm({ ...accountForm, fullName: event.target.value })} required /></label>
-            <label>Email<input type="email" value={accountForm.email} onChange={(event) => setAccountForm({ ...accountForm, email: event.target.value })} required /></label>
-            <label>Password<input type="password" minLength="6" autoComplete="new-password" value={accountForm.password} onChange={(event) => setAccountForm({ ...accountForm, password: event.target.value })} required /></label>
-            <label>Admin Code<input type="password" autoComplete="off" value={accountForm.adminCode} onChange={(event) => setAccountForm({ ...accountForm, adminCode: event.target.value })} required /></label>
-            <button type="submit" disabled={accountSaving}>{accountSaving ? "Creating..." : "Create account"}</button>
+      {notice && <p className="notice" role="status">{notice}</p>}
+      <div className="portal-layout">
+        <aside className="card portal-sidebar">
+          <div className="sidebar-heading"><h2>Your courses</h2><span className="course-count">{courses.length}</span></div>
+          {courses.map((course) => (
+            <button type="button" key={course} className={`portal-nav-item ${course === courseName ? "selected" : ""}`} onClick={() => selectCourse(course)}>
+              <span>{course}</span>
+            </button>
+          ))}
+          <form className="sidebar-add-form" onSubmit={addCourse}>
+            <label htmlFor="new-course">Add a course</label>
+            <input id="new-course" value={newCourse} onChange={(event) => setNewCourse(event.target.value)} placeholder="Course name" required />
+            <button type="submit">Add Course</button>
           </form>
-          {accountMessage && <p className="notice" role="status">{accountMessage}</p>}
-        </div>
-        <div className="card">
-          <h2>Class Attendance QR</h2>
-          <form onSubmit={createSession}>
-            <label>Class title<input value={className} onChange={(e) => setClassName(e.target.value)} required /></label>
-            <label>Validity (minutes)<input type="number" min="1" max="180" value={minutes} onChange={(e) => setMinutes(e.target.value)} required /></label>
-            <button type="submit">Generate QR</button>
-          </form>
-          {qr && <div className="qr-box">
-            <p className="qr-session-title">{qr.title}</p>
-            <p className="qr-session-professor">Professor: {user.fullName}</p>
-            <div className="qr-code-card"><QRCodeSVG value={qr.qrUrl} size={180} /></div>
-            <p className="muted">Students can scan this active QR from their dashboard to connect to this course.</p>
-            <p className="qr-countdown-label">Time remaining</p>
-            <p className="qr-countdown">{remaining || "00:00"}</p>
-            <p className="muted">Expires: {new Date(qr.expiresAt).toLocaleString()}</p>
-            {qr.isActive !== false && <button className="danger" onClick={endSession}>End Session</button>}
-          </div>}
-        </div>
-      </div>
-
-      <div className="grid">
-        <div className="card">
-          <h2>Students</h2>
-          <div className="table-wrap">
-            <table><thead><tr><th>Student ID</th><th>Name</th><th>Field</th><th>Email</th></tr></thead>
-              <tbody>{loading ? <tr><td colSpan="4" className="table-message">Loading...</td></tr> : (students || []).map((student) => (
-                <tr className={`clickable ${selected?._id === student._id ? "selected" : ""}`} key={student._id} onClick={() => openStudent(student)}>
-                  <td>{student.studentId}</td><td>{student.fullName}</td><td>{student.field || student.department}</td><td>{student.email}</td>
-                </tr>
-              ))}{!loading && !(students || []).length && !error && <tr><td colSpan="4" className="table-message">Abhi koi record nahi hai.</td></tr>}</tbody>
-            </table>
+        </aside>
+        <div className="portal-main">
+          <div className="stats-grid course-stats">
+            <div><strong>{stats?.studentCount || 0}</strong><span>Students</span></div>
+            <div><strong>{stats?.sessionCount || 0}</strong><span>Sessions</span></div>
+            <div><strong>{stats?.attendanceCount || 0}</strong><span>Records</span></div>
+            <div><strong>{stats?.presentCount || 0}</strong><span>Present</span></div>
           </div>
-        </div>
-        {selected && (
+          <div className="grid">
+            <div className="card">
+              <h2>Class attendance session</h2>
+              <form onSubmit={createSession}>
+                <label>Validity (minutes)<input type="number" min="1" max="180" value={minutes} onChange={(event) => setMinutes(event.target.value)} required /></label>
+                <button type="submit" disabled={!courseName}>Generate Attendance QR</button>
+              </form>
+              {session && <div className="qr-box">
+                <p className="qr-session-title">{courseName}</p>
+                <div className="qr-code-card"><QRCodeSVG value={session.qrUrl} size={180} /></div>
+                <p className="muted">Students use this QR to join and check in while the session is active.</p>
+                <p className="muted">Expires: {new Date(session.expiresAt).toLocaleString()}</p>
+                {session.isActive !== false && <button className="danger" onClick={endSession}>End Session</button>}
+              </div>}
+            </div>
+            <div className="card">
+              <h2>Student enrollment QR</h2>
+              <label>Course session
+                <select value={inviteSessionId} onChange={(event) => setInviteSessionId(event.target.value)} disabled={!sessions.length}>
+                  {!sessions.length && <option value="">Create a class session first</option>}
+                  {sessions.map((item) => <option key={item._id} value={item._id}>{item.title}</option>)}
+                </select>
+              </label>
+              <button onClick={createInvite} disabled={!sessions.length}>Generate Enrollment QR</button>
+              {invite && <div className="qr-box"><div className="qr-code-card"><QRCodeSVG value={invite.url} size={180} /></div><p>{invite.courseName}</p><p className="muted">Expires: {new Date(invite.expiresAt).toLocaleString()}</p></div>}
+            </div>
+          </div>
           <div className="card">
-            <h2>{selected.fullName} — Attendance</h2>
-            {qr && <div className="actions"><button onClick={() => mark(qr._id, selected._id, "Present")}>Mark Present</button><button onClick={() => mark(qr._id, selected._id, "Leave")}>Mark Leave</button></div>}
-            <div className="table-wrap"><table><thead><tr><th>Date</th><th>Time</th><th>Class</th><th>Status</th><th>Location</th><th>Snapshot</th></tr></thead>
-              <tbody>{historyLoading ? <tr><td colSpan="6" className="table-message">Loading...</td></tr> : history.map((record) => <tr key={record._id}><td>{record.date}</td><td>{record.time}</td><td>{record.sessionId?.title || "-"}</td><td><AttendanceStatus status={record.status} /></td><td>{record.location?.isInCampus ? "In campus" : "-"} {record.location?.distanceMeters != null ? `(${Math.round(record.location.distanceMeters)} m)` : ""}</td><td>{record.capturedImageUrl ? <a href={API_URL + record.capturedImageUrl} target="_blank" rel="noreferrer"><img className="thumb" src={API_URL + record.capturedImageUrl} alt="Snapshot" /></a> : "-"}</td></tr>)}{!historyLoading && !history.length && <tr><td colSpan="6" className="table-message">Abhi koi record nahi hai.</td></tr>}</tbody>
+            <div className="section-heading"><h2>{courseName || "Select a course"} students</h2><p>Choose a student to view their details and course attendance.</p></div>
+            <div className="table-wrap"><table>
+              <thead><tr><th>Student ID</th><th>Name</th><th>Field</th><th>Email</th></tr></thead>
+              <tbody>{loading
+                ? <tr><td colSpan="4" className="table-message">Loading students...</td></tr>
+                : students.map((student) => (
+                  <tr className="clickable" key={student._id} onClick={() => openStudent(student)}>
+                    <td>{student.studentId}</td><td>{student.fullName}</td><td>{student.field || student.department || "-"}</td><td>{student.email}</td>
+                  </tr>
+                ))}
+                {!loading && students.length === 0 && <tr><td colSpan="4" className="table-message">No students are enrolled in this course yet.</td></tr>}
+              </tbody>
             </table></div>
           </div>
-        )}
+          <div className="card">
+            <h2>Recent sessions</h2>
+            <div className="table-wrap"><table><thead><tr><th>Course</th><th>Created</th><th>Expires</th><th>Status</th></tr></thead>
+              <tbody>{sessions.map((item) => <tr key={item._id}><td>{item.title}</td><td>{new Date(item.createdAt).toLocaleString()}</td><td>{new Date(item.expiresAt).toLocaleString()}</td><td><span className={`session-status ${item.isActive ? "active" : "ended"}`}>{item.isActive ? "Active" : "Ended"}</span></td></tr>)}
+                {!sessions.length && <tr><td colSpan="4" className="table-message">No sessions created for this course yet.</td></tr>}</tbody>
+            </table></div>
+          </div>
+        </div>
       </div>
-      {qr && <button className="secondary" onClick={markAbsent}>Mark Remaining Students Absent</button>}
-      <div className="section-heading"><h2>Recent Sessions</h2><p>Previously created class attendance sessions.</p></div>
-      <div className="table-wrap"><table><thead><tr><th>Class</th><th>Created</th><th>Expires</th><th>Status</th></tr></thead><tbody>{loading ? <tr><td colSpan="4" className="table-message">Loading...</td></tr> : (sessions || []).map((session) => <tr key={session._id}><td>{session.title}</td><td>{new Date(session.createdAt).toLocaleString()}</td><td>{new Date(session.expiresAt).toLocaleString()}</td><td><span className={`session-status ${session.isActive ? "active" : "ended"}`}>{session.isActive ? "Active" : "Ended"}</span></td></tr>)}{!loading && !(sessions || []).length && !error && <tr><td colSpan="4" className="table-message">Abhi koi record nahi hai.</td></tr>}</tbody></table></div>
+      <StudentDetailModal student={selected} history={history} loading={historyLoading} courseName={courseName} session={session} onClose={() => setSelected(null)} onMark={markAttendance} />
     </section>
   );
 }
@@ -884,11 +1068,12 @@ function App() {
     <Layout user={auth.user} logout={auth.logout}>
       <ErrorPopup message={auth.error} onClose={auth.clearError} />
       <Routes>
-        <Route path="/" element={auth.loading ? null : <Navigate to={auth.user ? (auth.user.role === "admin" ? "/admin" : "/student") : "/login"} replace />} />
+        <Route path="/" element={auth.loading ? null : <Navigate to={auth.user ? portalForRole(auth.user.role) : "/login"} replace />} />
         <Route path="/login" element={<Login auth={auth} />} />
         <Route path="/register" element={<Register />} />
         <Route path="/student" element={<Protected user={auth.user} loading={auth.loading} role="student"><StudentAttendance user={auth.user} /></Protected>} />
         <Route path="/admin" element={<Protected user={auth.user} loading={auth.loading} role="admin"><AdminPortal user={auth.user} /></Protected>} />
+        <Route path="/professor" element={<Protected user={auth.user} loading={auth.loading} role="professor"><ProfessorPortal user={auth.user} /></Protected>} />
         <Route path="/qr-checkin" element={<QRCheckin user={auth.user} authLoading={auth.loading} />} />
       </Routes>
     </Layout>

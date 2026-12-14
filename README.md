@@ -17,7 +17,7 @@ npm install
 Copy-Item .env.example .env
 ```
 
-Edit `backend/.env`. Set a strong `JWT_SECRET`, `ADMIN_SECRET_CODE`, `SERVICE_API_KEY`, and your real university coordinates/radius.
+Edit `backend/.env`. Set a strong `JWT_SECRET` and `SERVICE_API_KEY`, your real university coordinates/radius, and the `ADMIN_NAME`, `ADMIN_EMAIL`, and `ADMIN_PASSWORD` values used to provision the single system administrator. Use a unique admin password of at least 12 characters; keep it in your deployment secret store and never commit it.
 Replace `MONGO_URL` with your MongoDB Atlas or local MongoDB connection URL. The default database name is `face_attendance_db`; it can optionally be overridden with `DB_NAME`.
 
 Test the database connection before starting the application:
@@ -25,9 +25,12 @@ Test the database connection before starting the application:
 ```powershell
 cd backend
 npm run test:db
+npm run seed:admin
 ```
 
-Start MongoDB, then:
+The seed command creates the one system Admin. It is safe to rerun for the matching Admin email, and refuses to proceed if multiple Admin accounts need manual resolution. No public Admin or Professor signup is available.
+
+Start the backend, then:
 
 ```powershell
 cd backend
@@ -66,7 +69,7 @@ pip install -r requirements.txt
 python attendance_camera.py
 ```
 
-Before running the camera, create a class session in the Admin portal and ensure at least one student has checked in and is within the campus geofence.
+Before running the camera, create a class session in the Professor portal and ensure at least one student has checked in and is within the campus geofence.
 
 ## Free face-photo persistence on Render
 
@@ -78,12 +81,12 @@ Attendance snapshots under `/uploads/attendance/...` still use the existing loca
 
 ## Testing
 
-1. Provision the first Admin account once by calling `/api/auth/register` with `role: "admin"` and the secret code from `backend/.env`. This bootstrap is disabled after an active Admin exists. In the authenticated Admin portal, the same code is required to create additional administrator accounts and to generate student enrollment QR codes; student accounts remain enrollment-QR-only.
-2. In the Admin portal, create a class session, choose it under **Enrollment QR**, then generate the student enrollment QR.
-3. Open that enrollment QR on a student device and register with a clear front-facing photo. The student is automatically joined to the selected professor/course.
-4. Generate a class Attendance QR with a validity duration. The QR identifies the professor and course session.
-5. In the Student Dashboard, use **Scan to Join Course** to add another professor/course; it appears in the joined-professors sidebar. Attendance and sessions are fetched for the selected membership.
-6. To verify campus location, scan a professor's active course QR while logged in as the student and allow browser GPS. Use HTTPS or `localhost`; remote/mobile GPS testing usually requires HTTPS.
+1. Sign in with the seeded system Admin credentials. Create Professor accounts from the Admin Portal, assigning one or more courses and generating a password to share securely.
+2. Sign in as a Professor. Create a class session, then generate a student enrollment QR from that session.
+3. Open the enrollment QR on a student device and register with a clear front-facing photo. The student is automatically joined to that professor/course.
+4. Professors can add courses from their sidebar, create course sessions, and view enrolled students. Selecting a student opens their attendance details in a modal.
+5. In the Student Dashboard, use **Scan to Join Course** to add another professor/course; it appears in the joined-professors sidebar. Attendance and sessions remain scoped to the selected membership.
+6. To verify campus location, scan the active course QR while logged in as the student and allow browser GPS. Use HTTPS or `localhost`; remote/mobile GPS testing usually requires HTTPS.
 7. Start `attendance_camera.py`. A matched student must be enrolled in the session's course and have a valid campus check-in to be marked Present.
 8. Review course-specific sessions and attendance from the Student Dashboard; the student's uploaded face photo appears under Personal Details.
 

@@ -36,7 +36,7 @@ async function testDatabaseConnection() {
     process.exit(1);
   }
 
-  for (const key of ["JWT_SECRET", "ADMIN_SECRET_CODE", "SERVICE_API_KEY"]) {
+  for (const key of ["JWT_SECRET", "SERVICE_API_KEY"]) {
     if (!process.env[key] || process.env[key].trim() === "") {
       console.error(`${key} is missing. Set it in backend/.env.`);
       process.exit(1);

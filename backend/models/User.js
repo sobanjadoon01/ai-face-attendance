@@ -9,11 +9,18 @@ const userSchema = new mongoose.Schema({
   email: { type: String, required: true, unique: true, lowercase: true, trim: true },
   phone: { type: String, trim: true },
   passwordHash: { type: String, required: true },
-  role: { type: String, enum: ["student", "admin"], default: "student" },
+  role: { type: String, enum: ["student", "professor", "admin"], default: "student" },
+  courses: { type: [String], default: [] },
+  isSystemAdmin: { type: Boolean, default: false },
   faceImageUrl: { type: String, default: "" },
   faceEncoding: { type: [Number], default: undefined },
   isActive: { type: Boolean, default: true },
   createdAt: { type: Date, default: Date.now }
 });
+
+userSchema.index(
+  { isSystemAdmin: 1 },
+  { unique: true, partialFilterExpression: { isSystemAdmin: true } }
+);
 
 module.exports = mongoose.model("User", userSchema);

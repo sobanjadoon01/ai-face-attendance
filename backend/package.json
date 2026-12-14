@@ -6,7 +6,8 @@
   "scripts": {
     "start": "node server.js",
     "dev": "node --watch server.js",
-    "test:db": "node test-db.js"
+    "test:db": "node test-db.js",
+    "seed:admin": "node seed-admin.js"
   },
   "keywords": [],
   "author": "",
