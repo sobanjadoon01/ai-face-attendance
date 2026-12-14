@@ -10,6 +10,7 @@ const API_URL = import.meta.env.PROD && (!configuredApiUrl || isLocalApiUrl)
   ? "https://face-attendence-system-m51y.onrender.com"
   : configuredApiUrl || "http://localhost:5000";
 const AUTH_INVALID_EVENT = "faceattend:auth-invalid";
+const PORTAL_NAV_OPEN_EVENT = "faceattend:open-portal-navigation";
 const assetUrl = (value) => {
   if (!value) return "";
   try {
@@ -165,10 +166,39 @@ function PopupModal({ title, onClose, children, className = "" }) {
   );
 }
 
-function PortalSidebar({ expanded, onToggleExpanded, mobileOpen, onCloseMobile, children }) {
+function PortalSidebar({
+  user,
+  contextLabel,
+  footerIcon,
+  footerTitle,
+  footerDetail,
+  expanded,
+  onToggleExpanded,
+  mobileOpen,
+  setMobileOpen,
+  children
+}) {
+  useEffect(() => {
+    function handleOpenMobile() {
+      setMobileOpen(true);
+    }
+    window.addEventListener(PORTAL_NAV_OPEN_EVENT, handleOpenMobile);
+    return () => window.removeEventListener(PORTAL_NAV_OPEN_EVENT, handleOpenMobile);
+  }, [setMobileOpen]);
+
+  useEffect(() => {
+    if (!mobileOpen) return undefined;
+    function handleKeyDown(event) {
+      if (event.key === "Escape") setMobileOpen(false);
+    }
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [mobileOpen, setMobileOpen]);
+
+  const initials = user?.fullName?.split(/\s+/).filter(Boolean).slice(0, 2).map((part) => part[0]).join("").toUpperCase() || "?";
   return (
     <>
-      {mobileOpen && <button className="sidebar-scrim" type="button" onClick={onCloseMobile} aria-label="Close navigation menu" />}
+      {mobileOpen && <button className="sidebar-scrim" type="button" onClick={() => setMobileOpen(false)} aria-label="Close navigation menu" />}
       <aside className={`card portal-sidebar ${expanded ? "" : "collapsed"} ${mobileOpen ? "mobile-open" : ""}`}>
         <button
           className="sidebar-collapse-toggle"
@@ -179,14 +209,24 @@ function PortalSidebar({ expanded, onToggleExpanded, mobileOpen, onCloseMobile, 
         >
           <span aria-hidden="true">{expanded ? "‹" : "›"}</span>
         </button>
-        {children}
+        <div className="sidebar-profile">
+          <span className="sidebar-avatar" aria-hidden="true">{initials}</span>
+          <span className="sidebar-profile-copy">
+            <strong className="sidebar-label">{user?.fullName || "Portal"}</strong>
+            <small className="sidebar-label">{contextLabel}</small>
+          </span>
+        </div>
+        <div className="sidebar-content">{children}</div>
+        <div className="sidebar-footer">
+          <span className="sidebar-icon" aria-hidden="true">{footerIcon}</span>
+          <span className="sidebar-footer-copy sidebar-label">
+            <strong>{footerTitle}</strong>
+            <small>{footerDetail}</small>
+          </span>
+        </div>
       </aside>
     </>
   );
-}
-
-function SidebarMenuButton({ onClick }) {
-  return <button className="sidebar-menu-trigger secondary" type="button" onClick={onClick}>☰ Menu</button>;
 }
 
 async function verifySessionLocation(qrToken) {
@@ -307,6 +347,12 @@ function Layout({ user, logout, children, loadingMessage }) {
         <Link className="brand" to="/"><BrandLogo /><span>FaceAttend</span></Link>
         {user && showUserNav && (
           <nav>
+            <button
+              className="portal-menu-trigger secondary"
+              type="button"
+              aria-label="Open portal navigation"
+              onClick={() => window.dispatchEvent(new Event(PORTAL_NAV_OPEN_EVENT))}
+            >☰</button>
             {user.role === "admin"
               ? <Link to="/admin">Portal</Link>
               : user.role === "professor"
@@ -607,7 +653,6 @@ function StudentAttendance({ user }) {
     <section>
       <div className="page-heading">
         <div><p className="eyebrow">STUDENT DASHBOARD</p><h1>My Attendance</h1><p>Review your courses, attendance and class check-ins.</p></div>
-        <SidebarMenuButton onClick={() => setMobileSidebarOpen(true)} />
       </div>
       <ErrorPopup
         message={[error, scanError].filter(Boolean).join(" ")}
@@ -615,28 +660,38 @@ function StudentAttendance({ user }) {
       />
       <div className={`student-dashboard ${sidebarExpanded ? "" : "sidebar-collapsed"}`}>
         <PortalSidebar
+          user={user}
+          contextLabel="Student workspace"
+          footerIcon={String(connections.length)}
+          footerTitle="Joined courses"
+          footerDetail={`${connections.length} professor${connections.length === 1 ? "" : "s"} connected`}
           expanded={sidebarExpanded}
           onToggleExpanded={() => setSidebarExpanded((value) => !value)}
           mobileOpen={mobileSidebarOpen}
-          onCloseMobile={() => setMobileSidebarOpen(false)}
+          setMobileOpen={setMobileSidebarOpen}
         >
-          <div className="sidebar-heading"><h2><span className="sidebar-label">Joined courses</span></h2></div>
-          <button className="sidebar-action" type="button" onClick={() => { setActiveModal("profile"); setMobileSidebarOpen(false); }}>
-            <span className="sidebar-icon">◎</span><span className="sidebar-label">Personal Details</span>
-          </button>
-          <button className="sidebar-action" type="button" disabled={!selectedCourse} onClick={() => { setActiveModal("course-sessions"); setMobileSidebarOpen(false); }}>
-            <span className="sidebar-icon">▤</span><span className="sidebar-label">Course Sessions</span>
-          </button>
-          <button disabled={loading || joining} className={`portal-nav-item ${!selectedCourseId ? "selected" : ""}`} onClick={() => selectCourse("")} title="All attendance">
-            <span className="sidebar-icon">A</span><span className="sidebar-label">All attendance</span>
-          </button>
-          {connections.map((connection) => (
-            <button disabled={loading || joining} className={`portal-nav-item ${selectedCourseId === connection._id ? "selected" : ""}`} key={connection._id} onClick={() => selectCourse(connection._id)} title={`${connection.professorId?.fullName || "Professor"} — ${connection.courseName}`}>
-              <span className="sidebar-icon">{connection.professorId?.fullName?.charAt(0)?.toUpperCase() || "P"}</span>
-              <span className="sidebar-label"><strong>{connection.professorId?.fullName || "Professor"}</strong><small>{connection.courseName}</small></span>
+          <div className="sidebar-group">
+            <p className="sidebar-section-label">QUICK ACCESS</p>
+            <button className="sidebar-action" type="button" onClick={() => { setActiveModal("profile"); setMobileSidebarOpen(false); }}>
+              <span className="sidebar-icon">◎</span><span className="sidebar-label">Personal Details</span>
             </button>
-          ))}
-          {!loading && !connections.length && <p className="muted">Scan a professor's active course QR to join.</p>}
+            <button className="sidebar-action" type="button" disabled={!selectedCourse} onClick={() => { setActiveModal("course-sessions"); setMobileSidebarOpen(false); }}>
+              <span className="sidebar-icon">▤</span><span className="sidebar-label">Course Sessions</span>
+            </button>
+            <button disabled={loading || joining} className={`portal-nav-item ${!selectedCourseId ? "selected" : ""}`} onClick={() => selectCourse("")} title="All attendance">
+              <span className="sidebar-icon">A</span><span className="sidebar-label">All attendance</span>
+            </button>
+          </div>
+          <div className="sidebar-group">
+            <p className="sidebar-section-label">JOINED PROFESSORS / COURSES</p>
+            {connections.map((connection) => (
+              <button disabled={loading || joining} className={`portal-nav-item ${selectedCourseId === connection._id ? "selected" : ""}`} key={connection._id} onClick={() => selectCourse(connection._id)} title={`${connection.professorId?.fullName || "Professor"} — ${connection.courseName}`}>
+                <span className="sidebar-icon">{connection.professorId?.fullName?.charAt(0)?.toUpperCase() || "P"}</span>
+                <span className="sidebar-label"><strong>{connection.professorId?.fullName || "Professor"}</strong><small>{connection.courseName}</small></span>
+              </button>
+            ))}
+            {!loading && !connections.length && <p className="muted">Scan a professor's active course QR to join.</p>}
+          </div>
         </PortalSidebar>
         <div className="student-content">
           {scanMessage && <p className="notice">{scanMessage}</p>}
@@ -865,35 +920,44 @@ function AdminPortal({ user }) {
     <section>
       <div className="page-heading">
         <div><p className="eyebrow">CAMPUS MANAGEMENT</p><h1>Welcome, {user.fullName}</h1><p>Manage professor accounts and their assigned courses.</p></div>
-        <SidebarMenuButton onClick={() => setMobileSidebarOpen(true)} />
       </div>
       <ErrorPopup message={error} onClose={() => setError("")} />
       {notice && <p className="notice" role="status">{notice}</p>}
       <div className={`portal-layout ${sidebarExpanded ? "" : "sidebar-collapsed"}`}>
         <PortalSidebar
+          user={user}
+          contextLabel="Campus administration"
+          footerIcon={String(professors?.length || 0)}
+          footerTitle="Professor accounts"
+          footerDetail="Managed in this workspace"
           expanded={sidebarExpanded}
           onToggleExpanded={() => setSidebarExpanded((value) => !value)}
           mobileOpen={mobileSidebarOpen}
-          onCloseMobile={() => setMobileSidebarOpen(false)}
+          setMobileOpen={setMobileSidebarOpen}
         >
-          <div className="sidebar-heading"><h2><span className="sidebar-label">Professors</span></h2><span className="course-count">{professors?.length || 0}</span></div>
-          <button className="sidebar-action" type="button" title="Create Professor" onClick={() => { setActiveModal("create-professor"); setMobileSidebarOpen(false); }}>
-            <span className="sidebar-icon">+</span><span className="sidebar-label">Create Professor</span>
-          </button>
-          {professors === null && <p className="muted">Loading accounts...</p>}
-          {(professors || []).map((professor) => (
-            <button
-              type="button"
-              className={`portal-nav-item ${selectedId === professor._id ? "selected" : ""}`}
-              key={professor._id}
-              title={professor.fullName}
-              onClick={() => { setSelectedId(professor._id); setMobileSidebarOpen(false); }}
-            >
-              <span className="sidebar-icon">{professor.fullName?.charAt(0)?.toUpperCase() || "P"}</span>
-              <span className="sidebar-label">{professor.fullName}<small>{professor.courses?.length || 0} courses</small></span>
+          <div className="sidebar-group">
+            <p className="sidebar-section-label">ACCOUNT TOOLS</p>
+            <button className="sidebar-action" type="button" title="Create Professor" onClick={() => { setActiveModal("create-professor"); setMobileSidebarOpen(false); }}>
+              <span className="sidebar-icon">+</span><span className="sidebar-label">Create Professor</span>
             </button>
-          ))}
-          {professors?.length === 0 && <p className="muted">No professor accounts yet.</p>}
+          </div>
+          <div className="sidebar-group">
+            <div className="sidebar-heading"><h2><span className="sidebar-label">Professors</span></h2><span className="course-count">{professors?.length || 0}</span></div>
+            {professors === null && <p className="muted">Loading accounts...</p>}
+            {(professors || []).map((professor) => (
+              <button
+                type="button"
+                className={`portal-nav-item ${selectedId === professor._id ? "selected" : ""}`}
+                key={professor._id}
+                title={professor.fullName}
+                onClick={() => { setSelectedId(professor._id); setMobileSidebarOpen(false); }}
+              >
+                <span className="sidebar-icon">{professor.fullName?.charAt(0)?.toUpperCase() || "P"}</span>
+                <span className="sidebar-label">{professor.fullName}<small>{professor.courses?.length || 0} courses</small></span>
+              </button>
+            ))}
+            {professors?.length === 0 && <p className="muted">No professor accounts yet.</p>}
+          </div>
         </PortalSidebar>
         <div className="portal-main">
           {selected ? (
@@ -1210,36 +1274,44 @@ function ProfessorPortal({ user }) {
     <section>
       <div className="page-heading">
         <div><p className="eyebrow">COURSE MANAGEMENT</p><h1>Welcome, {user.fullName}</h1><p>Manage your courses, students and attendance.</p></div>
-        <SidebarMenuButton onClick={() => setMobileSidebarOpen(true)} />
       </div>
       <ErrorPopup message={error} onClose={() => setError("")} />
       {notice && <p className="notice" role="status">{notice}</p>}
       <div className={`portal-layout ${sidebarExpanded ? "" : "sidebar-collapsed"}`}>
         <PortalSidebar
+          user={user}
+          contextLabel="Course management"
+          footerIcon={courseName?.charAt(0)?.toUpperCase() || "C"}
+          footerTitle={courseName || "No course selected"}
+          footerDetail={`${students.length} students · ${sessions.length} sessions`}
           expanded={sidebarExpanded}
           onToggleExpanded={() => setSidebarExpanded((value) => !value)}
           mobileOpen={mobileSidebarOpen}
-          onCloseMobile={() => setMobileSidebarOpen(false)}
+          setMobileOpen={setMobileSidebarOpen}
         >
-          <div className="sidebar-heading"><h2><span className="sidebar-label">Your courses</span></h2><span className="course-count">{courses.length}</span></div>
-          {courses.map((course) => (
-            <button type="button" key={course} title={course} className={`portal-nav-item ${course === courseName ? "selected" : ""}`} onClick={() => selectCourse(course)}>
-              <span className="sidebar-icon">{course.charAt(0).toUpperCase()}</span><span className="sidebar-label">{course}</span>
+          <div className="sidebar-group">
+            <div className="sidebar-heading"><h2><span className="sidebar-label">Your courses</span></h2><span className="course-count">{courses.length}</span></div>
+            {courses.map((course) => (
+              <button type="button" key={course} title={course} className={`portal-nav-item ${course === courseName ? "selected" : ""}`} onClick={() => selectCourse(course)}>
+                <span className="sidebar-icon">{course.charAt(0).toUpperCase()}</span><span className="sidebar-label">{course}</span>
+              </button>
+            ))}
+            <button className="sidebar-action" type="button" title="Add a course" onClick={() => { setActiveTool("add-course"); setMobileSidebarOpen(false); }}>
+              <span className="sidebar-icon">+</span><span className="sidebar-label">Add a course</span>
             </button>
-          ))}
-          <button className="sidebar-action" type="button" title="Add a course" onClick={() => { setActiveTool("add-course"); setMobileSidebarOpen(false); }}>
-            <span className="sidebar-icon">+</span><span className="sidebar-label">Add a course</span>
-          </button>
-          <div className="sidebar-divider" />
-          <button className="sidebar-action" type="button" title="Attendance session QR" disabled={!courseName} onClick={() => { setActiveTool("session"); setMobileSidebarOpen(false); }}>
-            <span className="sidebar-icon">▦</span><span className="sidebar-label">Attendance QR</span>
-          </button>
-          <button className="sidebar-action" type="button" title="Student Registration QR" disabled={!sessions.length} onClick={openRegistrationQr}>
-            <span className="sidebar-icon">⌗</span><span className="sidebar-label">Student Registration QR</span>
-          </button>
-          <button className="sidebar-action" type="button" title="Recent sessions" disabled={!courseName} onClick={() => { setActiveTool("recent-sessions"); setMobileSidebarOpen(false); }}>
-            <span className="sidebar-icon">◷</span><span className="sidebar-label">Recent sessions</span>
-          </button>
+          </div>
+          <div className="sidebar-group">
+            <p className="sidebar-section-label">COURSE TOOLS</p>
+            <button className="sidebar-action" type="button" title="Attendance session QR" disabled={!courseName} onClick={() => { setActiveTool("session"); setMobileSidebarOpen(false); }}>
+              <span className="sidebar-icon">▦</span><span className="sidebar-label">Attendance QR</span>
+            </button>
+            <button className="sidebar-action" type="button" title="Student Registration QR" disabled={!sessions.length} onClick={openRegistrationQr}>
+              <span className="sidebar-icon">⌗</span><span className="sidebar-label">Student Registration QR</span>
+            </button>
+            <button className="sidebar-action" type="button" title="Recent sessions" disabled={!courseName} onClick={() => { setActiveTool("recent-sessions"); setMobileSidebarOpen(false); }}>
+              <span className="sidebar-icon">◷</span><span className="sidebar-label">Recent sessions</span>
+            </button>
+          </div>
         </PortalSidebar>
         <div className="portal-main">
           <div className="stats-grid course-stats">
