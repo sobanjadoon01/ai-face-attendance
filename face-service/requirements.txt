@@ -3,3 +3,4 @@ face-recognition
 numpy
 requests
 python-dotenv
+pyserial
