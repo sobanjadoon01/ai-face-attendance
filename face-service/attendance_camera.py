@@ -66,12 +66,14 @@ def load_faces():
             print(f"Skipping {name}: face encoding failed ({error}).")
             continue
 
-        if encodings:
+        if len(encodings) == 1:
             known_encodings.append(encodings[0])
             known_ids.append(student["studentId"])
             known_names.append(name)
-        else:
+        elif not encodings:
             print(f"Skipping {name}: no detectable face in the uploaded image.")
+        else:
+            print(f"Skipping {name}: uploaded image contains multiple faces.")
     print(f"Loaded face encodings for {len(known_encodings)} of {len(students)} student record(s).")
     return known_encodings, known_ids, known_names
 
@@ -118,10 +120,12 @@ def main():
             locations = face_recognition.face_locations(rgb)
             encodings = face_recognition.face_encodings(rgb, locations)
             for encoding, location in zip(encodings, locations):
-                matches = face_recognition.compare_faces(known_encodings, encoding, FACE_MATCH_TOLERANCE)
-                if True not in matches:
+                distances = face_recognition.face_distance(known_encodings, encoding)
+                if not len(distances):
                     continue
-                index = matches.index(True)
+                index = int(distances.argmin())
+                if distances[index] > FACE_MATCH_TOLERANCE:
+                    continue
                 student_id = known_ids[index]
                 if student_id not in allowed_ids or student_id in marked:
                     continue

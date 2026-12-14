@@ -330,6 +330,8 @@ app.post("/api/attendance/ai-mark", serviceAuth, attendanceUpload.single("snapsh
   try {
     const { studentId, sessionId, lat, lng, isInCampus, distanceMeters } = req.body;
     if (!studentId || !sessionId || !req.file) return res.status(400).json({ message: "studentId, sessionId and snapshot are required" });
+    const session = await Session.findOne({ _id: sessionId, isActive: true, expiresAt: { $gt: new Date() } });
+    if (!session) return res.status(403).json({ message: "No active session found" });
     const checkin = await QrCheckin.findOne({
       studentId, sessionId, isInCampus: true, expiresAt: { $gt: new Date() }
     });
