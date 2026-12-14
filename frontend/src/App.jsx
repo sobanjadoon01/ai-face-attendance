@@ -108,9 +108,26 @@ api.interceptors.response.use((response) => response, (error) => {
 });
 
 function getLocationErrorMessage(error) {
-  if (error.code === 1) return "Location permission denied. Allow location access and try again.";
-  if (error.code === 2) return "Location is unavailable. Check your device location settings.";
-  if (error.code === 3) return "Location request timed out. Try again.";
+  if (error.response) {
+    const message = error.response.data?.message;
+    if (
+      error.response.status === 403
+      && typeof message === "string"
+      && /outside the campus|join this professor/i.test(message)
+    ) {
+      return message;
+    }
+    return getFriendlyErrorMessage(error, "Location verification failed. Please try again.");
+  }
+  if (error.code === 1 || error.name === "NotAllowedError") {
+    return "Location permission is blocked. Allow location for this site in your browser or device settings, then retry. If you cannot enable it, contact your instructor for attendance assistance.";
+  }
+  if (error.code === 2 || error.code === "LOCATION_UNAVAILABLE") {
+    return "Your device could not determine your location. Turn on Location Services, move somewhere with a clearer signal, and retry. If it remains unavailable, contact your instructor for attendance assistance.";
+  }
+  if (error.code === 3 || error.name === "TimeoutError") {
+    return "The location request timed out. Keep Location Services on, move somewhere with a clearer signal, and retry.";
+  }
   return getFriendlyErrorMessage(error, "Location verification failed. Please try again.");
 }
 
@@ -124,8 +141,12 @@ function ErrorPopup({ message, onClose }) {
   if (!message) return null;
   return (
     <div className="error-toast" role="alert">
-      <span>{message}</span>
-      <button type="button" onClick={onClose} aria-label="Dismiss error">Dismiss</button>
+      <span className="error-toast-icon" aria-hidden="true">!</span>
+      <div className="error-toast-content">
+        <strong className="error-toast-title">Unable to complete this action</strong>
+        <span className="error-toast-message">{message}</span>
+      </div>
+      <button type="button" onClick={onClose} aria-label="Dismiss error">×</button>
     </div>
   );
 }
@@ -230,9 +251,30 @@ function PortalSidebar({
 }
 
 async function verifySessionLocation(qrToken) {
-  if (!navigator.geolocation) throw new Error("Geolocation is unavailable in this browser.");
+  const isLocalhost = /^(localhost|127(?:\.\d{1,3}){3}|::1)$/i.test(window.location.hostname);
+  if (window.isSecureContext === false || (window.location.protocol !== "https:" && !isLocalhost)) {
+    throw new Error("Location check-in requires a secure HTTPS connection. Open the HTTPS site and retry. If HTTPS is unavailable, contact your instructor for attendance assistance.");
+  }
+  if (!navigator.geolocation) {
+    const error = new Error("This browser does not support location check-in. Try an up-to-date browser on a device with Location Services, or contact your instructor for attendance assistance.");
+    error.code = "LOCATION_UNAVAILABLE";
+    throw error;
+  }
   let position;
   try {
+    if (navigator.permissions?.query) {
+      try {
+        const permission = await navigator.permissions.query({ name: "geolocation" });
+        if (permission.state === "denied") {
+          const error = new Error("Location permission is blocked.");
+          error.code = 1;
+          throw error;
+        }
+      } catch (error) {
+        if (error.code === 1) throw error;
+        // Some mobile browsers do not implement the permissions query for location.
+      }
+    }
     position = await new Promise((resolve, reject) => {
       navigator.geolocation.getCurrentPosition(resolve, reject, {
         enableHighAccuracy: true,

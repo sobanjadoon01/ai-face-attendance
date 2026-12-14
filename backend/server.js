@@ -244,7 +244,10 @@ app.get("/api/professor/stats", auth, requireRole("professor"), async (req, res)
     professorId: req.user._id,
     courseName
   });
-  const sessions = await Session.find({ createdBy: req.user._id, className: courseName }).select("_id");
+  const sessions = await Session.find({
+    createdBy: req.user._id,
+    $or: [{ className: courseName }, { title: courseName }]
+  }).select("_id");
   const sessionIds = sessions.map(({ _id }) => _id);
   res.json({
     studentCount: studentIds.length,
@@ -305,7 +308,7 @@ app.get("/api/sessions", auth, requireRole("professor"), async (req, res) => {
     if (!req.user.courses.includes(courseName)) {
       return res.status(403).json({ message: "Course is not assigned to this account" });
     }
-    filter.className = courseName;
+    filter.$or = [{ className: courseName }, { title: courseName }];
   }
   res.json(await Session.find(filter).sort({ createdAt: -1 }).limit(100));
 });
@@ -389,11 +392,16 @@ app.get("/api/students", auth, requireRole("professor"), async (req, res) => {
 });
 
 app.get("/api/students/:id/attendance", auth, async (req, res) => {
-  if (req.user.role === "student" && req.user._id.toString() !== req.params.id) {
-    return res.status(403).json({ message: "You can only view your own attendance" });
-  }
   if (req.user.role !== "student" && req.user.role !== "professor") {
     return res.status(403).json({ message: "You are not allowed to view attendance" });
+  }
+  let student = mongoose.isValidObjectId(req.params.id)
+    ? await User.findById(req.params.id).select("_id role")
+    : null;
+  if (!student) student = await User.findOne({ studentId: req.params.id, role: "student" }).select("_id role");
+  if (!student || student.role !== "student") return res.status(404).json({ message: "Student not found" });
+  if (req.user.role === "student" && req.user._id.toString() !== student._id.toString()) {
+    return res.status(403).json({ message: "You can only view your own attendance" });
   }
   let sessionIds;
   if (req.user.role === "professor") {
@@ -402,7 +410,7 @@ app.get("/api/students/:id/attendance", auth, async (req, res) => {
       return res.status(403).json({ message: "Course is not assigned to this account" });
     }
     const connections = await CourseConnection.find({
-      studentId: req.params.id,
+      studentId: student._id,
       professorId: req.user._id,
       courseName
     }).select("courseName");
@@ -417,7 +425,7 @@ app.get("/api/students/:id/attendance", auth, async (req, res) => {
     });
   }
   const records = await Attendance.find({
-    studentId: req.params.id,
+    studentId: student._id,
     ...(sessionIds ? { sessionId: { $in: sessionIds } } : {})
   }).populate("sessionId", "title className").sort({ createdAt: -1 });
   res.json(records);
@@ -531,24 +539,38 @@ app.post("/api/attendance/ai-mark", serviceAuth, attendanceUpload.single("snapsh
   try {
     const { studentId, sessionId, lat, lng, isInCampus, distanceMeters } = req.body;
     if (!studentId || !sessionId || !req.file) return res.status(400).json({ message: "studentId, sessionId and snapshot are required" });
+    if (!mongoose.isValidObjectId(studentId) || !mongoose.isValidObjectId(sessionId)) {
+      return res.status(400).json({ message: "studentId and sessionId must be valid IDs" });
+    }
     const session = await Session.findOne({ _id: sessionId, isActive: true, expiresAt: { $gt: new Date() } });
     if (!session) return res.status(403).json({ message: "No active session found" });
+    const student = await User.findOne({
+      _id: studentId,
+      role: "student",
+      isActive: true,
+      faceImageUrl: { $type: "string", $ne: "" }
+    }).select("_id");
+    if (!student) return res.status(403).json({ message: "Student is not active or face-enrolled" });
     const membership = await CourseConnection.exists({
-      studentId,
+      studentId: student._id,
       professorId: session.createdBy,
       courseName: session.className || session.title
     });
     if (!membership) return res.status(403).json({ message: "Student is not enrolled in this course" });
     const checkin = await QrCheckin.findOne({
-      studentId, sessionId, isInCampus: true, expiresAt: { $gt: new Date() }
+      studentId: student._id,
+      sessionId: session._id,
+      qrToken: session.qrToken,
+      isInCampus: true,
+      expiresAt: { $gt: new Date() }
     });
     if (!checkin) return res.status(403).json({ message: "No valid campus QR check-in found" });
-    const existing = await Attendance.findOne({ studentId, sessionId });
+    const existing = await Attendance.findOne({ studentId: student._id, sessionId: session._id });
     if (existing?.status === "Leave") return res.status(409).json({ message: "Existing Leave status was not overwritten" });
     if (existing?.status === "Present") return res.status(409).json({ message: "Attendance already marked Present" });
     const now = new Date();
     const record = await Attendance.create({
-      studentId, sessionId,
+      studentId: student._id, sessionId: session._id,
       date: now.toLocaleDateString("en-CA"),
       time: now.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
       status: "Present", markedBy: "ai_system",

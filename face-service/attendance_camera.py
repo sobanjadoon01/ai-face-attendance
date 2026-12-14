@@ -340,10 +340,12 @@ class ArduinoSerialBridge:
             prefix, payload = str(command).split("|", 1)
         except ValueError:
             return False
-        if prefix not in ("OK", "ERR"):
+        if prefix not in ("OK", "ERR", "SCAN"):
             return False
         payload = _safe_text(payload, 36)
         if not payload:
+            return False
+        if prefix == "SCAN" and payload != "READY":
             return False
         command = f"{prefix}|{payload}"
 
@@ -763,6 +765,7 @@ class AttendanceApp:
         alert_label = None
         alert_color = None
         alert_face_label = None
+        suppressed_condition = None
 
         def update_status(value):
             nonlocal last_status
@@ -770,12 +773,22 @@ class AttendanceApp:
                 last_status = value
                 self._post("status", value)
 
-        def start_alert(frame, locations, label, face_label, color, command):
+        def start_alert(
+            frame,
+            locations,
+            label,
+            face_label,
+            color,
+            command,
+            condition_key=None,
+        ):
             nonlocal alert_until, alert_label, alert_color, alert_face_label
+            nonlocal suppressed_condition
             alert_until = time.monotonic() + ALERT_HOLD_SECONDS
             alert_label = label
             alert_color = color
             alert_face_label = face_label
+            suppressed_condition = condition_key
             update_status(label)
             self.serial_bridge.send_command(
                 command,
@@ -848,6 +861,10 @@ class AttendanceApp:
             liveness = BlinkLiveness()
             update_status("Scanning. Keep one face in view and blink naturally.")
             self._post("liveness", "Waiting for a live blink")
+            self.serial_bridge.send_command(
+                "SCAN|READY",
+                debounce_key="scan-ready",
+            )
             frame_count = 0
             last_liveness_log = 0.0
 
@@ -907,7 +924,7 @@ class AttendanceApp:
                     self._post("student", "Not yet matched")
                     self._post("liveness", "Waiting for a live blink")
                     self.serial_bridge.send_command(
-                        "ERR|SCANNING",
+                        "SCAN|READY",
                         debounce_key="scan-ready",
                     )
 
@@ -923,6 +940,24 @@ class AttendanceApp:
                     self._post("student", "Not yet matched")
                     self._post("liveness", "Waiting for one face")
                     if len(locations) > 1:
+                        condition_key = "multiple-faces"
+                        if suppressed_condition == condition_key:
+                            for location in locations:
+                                self._draw_face(
+                                    frame,
+                                    location,
+                                    "One face only",
+                                    SCAN_ORANGE_BGR,
+                                )
+                            self._draw_alert_banner(
+                                frame,
+                                "SCANNING",
+                                SCAN_ORANGE_BGR,
+                            )
+                            frame_count += 1
+                            if frame_count % 3 == 0:
+                                self._post_frame(frame)
+                            continue
                         start_alert(
                             frame,
                             locations,
@@ -930,8 +965,20 @@ class AttendanceApp:
                             "One face only",
                             ERROR_RED_BGR,
                             "ERR|MULTI FACE",
+                            condition_key,
                         )
                     else:
+                        condition_key = "no-face"
+                        if suppressed_condition == condition_key:
+                            self._draw_alert_banner(
+                                frame,
+                                "SCANNING",
+                                SCAN_ORANGE_BGR,
+                            )
+                            frame_count += 1
+                            if frame_count % 3 == 0:
+                                self._post_frame(frame)
+                            continue
                         start_alert(
                             frame,
                             locations,
@@ -939,8 +986,12 @@ class AttendanceApp:
                             "Not detected",
                             ERROR_RED_BGR,
                             "ERR|NOT DETECTED",
+                            condition_key,
                         )
                     continue
+
+                if suppressed_condition in ("no-face", "multiple-faces"):
+                    suppressed_condition = None
 
                 encodings = face_recognition.face_encodings(
                     rgb_frame,
@@ -948,6 +999,22 @@ class AttendanceApp:
                 )
                 if len(encodings) != 1:
                     liveness.reset()
+                    if suppressed_condition == "face-not-read":
+                        self._draw_face(
+                            frame,
+                            locations[0],
+                            "Face not read",
+                            SCAN_ORANGE_BGR,
+                        )
+                        self._draw_alert_banner(
+                            frame,
+                            "SCANNING",
+                            SCAN_ORANGE_BGR,
+                        )
+                        frame_count += 1
+                        if frame_count % 3 == 0:
+                            self._post_frame(frame)
+                        continue
                     start_alert(
                         frame,
                         locations,
@@ -955,6 +1022,7 @@ class AttendanceApp:
                         "Face not read",
                         ERROR_RED_BGR,
                         "ERR|NOT DETECTED",
+                        "face-not-read",
                     )
                     self._post("liveness", "Face quality too low")
                     continue
@@ -964,6 +1032,22 @@ class AttendanceApp:
                     encodings[0],
                 )
                 if len(distances) == 0:
+                    if suppressed_condition == "no-match":
+                        self._draw_face(
+                            frame,
+                            locations[0],
+                            "Not recognized",
+                            SCAN_ORANGE_BGR,
+                        )
+                        self._draw_alert_banner(
+                            frame,
+                            "SCANNING",
+                            SCAN_ORANGE_BGR,
+                        )
+                        frame_count += 1
+                        if frame_count % 3 == 0:
+                            self._post_frame(frame)
+                        continue
                     start_alert(
                         frame,
                         locations,
@@ -971,6 +1055,7 @@ class AttendanceApp:
                         "Not recognized",
                         ERROR_RED_BGR,
                         "ERR|NOT FOUND",
+                        "no-match",
                     )
                     continue
 
@@ -984,6 +1069,22 @@ class AttendanceApp:
                     last_student = None
                     self._post("student", "Not yet matched")
                     self._post("liveness", "No live candidate")
+                    if suppressed_condition == "no-match":
+                        self._draw_face(
+                            frame,
+                            locations[0],
+                            "Not recognized",
+                            SCAN_ORANGE_BGR,
+                        )
+                        self._draw_alert_banner(
+                            frame,
+                            "SCANNING",
+                            SCAN_ORANGE_BGR,
+                        )
+                        frame_count += 1
+                        if frame_count % 3 == 0:
+                            self._post_frame(frame)
+                        continue
                     start_alert(
                         frame,
                         locations,
@@ -991,6 +1092,7 @@ class AttendanceApp:
                         "Not recognized",
                         ERROR_RED_BGR,
                         "ERR|NOT FOUND",
+                        "no-match",
                     )
                     continue
 
@@ -999,6 +1101,16 @@ class AttendanceApp:
                 if student_id != last_student:
                     last_student = student_id
                     self._post("student", student_name)
+
+                if suppressed_condition in ("no-match", "face-not-read"):
+                    suppressed_condition = None
+
+                if (
+                    suppressed_condition is not None
+                    and suppressed_condition.startswith("no-checkin:")
+                    and suppressed_condition != f"no-checkin:{student_id}"
+                ):
+                    suppressed_condition = None
 
                 if student_id in completed_student_ids:
                     liveness.reset()
@@ -1021,6 +1133,23 @@ class AttendanceApp:
                         "liveness",
                         "Face matched, but no valid QR check-in exists",
                     )
+                    condition_key = f"no-checkin:{student_id}"
+                    if suppressed_condition == condition_key:
+                        self._draw_face(
+                            frame,
+                            locations[0],
+                            "QR check-in needed",
+                            SCAN_ORANGE_BGR,
+                        )
+                        self._draw_alert_banner(
+                            frame,
+                            "SCANNING",
+                            SCAN_ORANGE_BGR,
+                        )
+                        frame_count += 1
+                        if frame_count % 3 == 0:
+                            self._post_frame(frame)
+                        continue
                     start_alert(
                         frame,
                         locations,
@@ -1028,6 +1157,7 @@ class AttendanceApp:
                         "No valid check-in",
                         ERROR_RED_BGR,
                         "ERR|NO CHECK-IN",
+                        condition_key,
                     )
                     continue
 
