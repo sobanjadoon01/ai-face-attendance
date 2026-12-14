@@ -129,6 +129,18 @@ function ErrorPopup({ message, onClose }) {
   );
 }
 
+function LoadingOverlay({ active, message = "Loading..." }) {
+  if (!active) return null;
+  return (
+    <div className="loading-overlay" role="status" aria-live="polite" aria-busy="true">
+      <div className="loading-card">
+        <span className="loading-spinner" aria-hidden="true" />
+        <span>{message}</span>
+      </div>
+    </div>
+  );
+}
+
 async function verifySessionLocation(qrToken) {
   if (!navigator.geolocation) throw new Error("Geolocation is unavailable in this browser.");
   let position;
@@ -238,7 +250,7 @@ function portalForRole(role) {
   return "/student";
 }
 
-function Layout({ user, logout, children }) {
+function Layout({ user, logout, children, loadingMessage }) {
   const location = useLocation();
   const showUserNav = !["/login", "/register"].includes(location.pathname);
   return (
@@ -257,7 +269,8 @@ function Layout({ user, logout, children }) {
           </nav>
         )}
       </header>
-      <main>{children}</main>
+      <main aria-busy={Boolean(loadingMessage)}>{children}</main>
+      <LoadingOverlay active={Boolean(loadingMessage)} message={loadingMessage} />
     </div>
   );
 }
@@ -267,11 +280,14 @@ function Login({ auth }) {
   const [search] = useSearchParams();
   const [form, setForm] = useState({ email: "", password: "" });
   const [error, setError] = useState("");
+  const [submitting, setSubmitting] = useState(false);
 
   async function submit(event) {
     event.preventEvent?.();
     event.preventDefault();
+    if (submitting) return;
     setError("");
+    setSubmitting(true);
     try {
       const { data } = await api.post("/api/auth/login", form);
       auth.saveAuth(data);
@@ -280,6 +296,8 @@ function Login({ auth }) {
       navigate(search.get("redirect") || redirect, { replace: true });
     } catch (err) {
       setError(getFriendlyErrorMessage(err, "Login failed. Please try again."));
+    } finally {
+      setSubmitting(false);
     }
   }
 
@@ -304,10 +322,11 @@ function Login({ auth }) {
         <form onSubmit={submit}>
           <label>Email<input type="email" value={form.email} onChange={(e) => setForm({ ...form, email: e.target.value })} required /></label>
           <label>Password<input type="password" value={form.password} onChange={(e) => setForm({ ...form, password: e.target.value })} required /></label>
-          <button type="submit">Login</button>
+          <button type="submit" disabled={submitting}>{submitting ? "Signing in..." : "Login"}</button>
         </form>
         <p className="auth-switch">Student access is provided through a professor's enrollment QR.</p>
       </section>
+      <LoadingOverlay active={submitting} message="Signing in..." />
     </div>
   );
 }
@@ -318,20 +337,25 @@ function Register() {
   const [form, setForm] = useState({ fullName: "", studentId: "", department: "", field: "", semester: "", email: "", phone: "", password: "" });
   const [face, setFace] = useState(null);
   const [error, setError] = useState("");
+  const [submitting, setSubmitting] = useState(false);
 
   async function submit(event) {
     event.preventDefault();
+    if (submitting) return;
     setError("");
-    const data = new FormData();
-    Object.entries(form).forEach(([key, value]) => data.append(key, value));
-    data.append("role", "student");
-    data.append("invite", search.get("invite") || "");
-    if (face) data.append("faceImage", face);
+    setSubmitting(true);
     try {
+      const data = new FormData();
+      Object.entries(form).forEach(([key, value]) => data.append(key, value));
+      data.append("role", "student");
+      data.append("invite", search.get("invite") || "");
+      if (face) data.append("faceImage", face);
       await api.post("/api/auth/register", data, { headers: { "Content-Type": "multipart/form-data" } });
       navigate("/login");
     } catch (err) {
       setError(getFriendlyErrorMessage(err, "Registration failed. Please try again."));
+    } finally {
+      setSubmitting(false);
     }
   }
 
@@ -363,10 +387,11 @@ function Register() {
           <label>Email<input type="email" value={form.email} onChange={(e) => setForm({ ...form, email: e.target.value })} required /></label>
           <label>Phone (optional)<input value={form.phone} onChange={(e) => setForm({ ...form, phone: e.target.value })} /></label>
           <label>Password<input type="password" minLength="6" value={form.password} onChange={(e) => setForm({ ...form, password: e.target.value })} required /></label>
-          <button type="submit">Sign Up</button>
+          <button type="submit" disabled={submitting}>{submitting ? "Creating account..." : "Sign Up"}</button>
         </form>
         <p className="auth-switch">Already registered? <Link to="/login">Log in</Link></p>
       </section>
+      <LoadingOverlay active={submitting} message="Creating your account..." />
     </div>
   );
 }
@@ -413,7 +438,7 @@ function StudentAttendance({ user }) {
   }, [user, selectedCourseId]);
 
   function selectCourse(connectionId) {
-    if (connectionId === selectedCourseId) return;
+    if (connectionId === selectedCourseId || joining) return;
     setError("");
     setLoading(true);
     setSelectedCourseId(connectionId);
@@ -503,7 +528,7 @@ function StudentAttendance({ user }) {
     <section>
       <div className="page-heading">
         <div><p className="eyebrow">STUDENT DASHBOARD</p><h1>My Attendance</h1><p>Review your courses, attendance and class check-ins.</p></div>
-        <button onClick={() => { setScanError(""); setScanMessage(""); setScanning((value) => !value); }}>
+        <button disabled={joining} onClick={() => { setScanError(""); setScanMessage(""); setScanning((value) => !value); }}>
           {scanning ? "Stop QR Scanner" : "Scan to Join Course"}
         </button>
       </div>
@@ -514,11 +539,11 @@ function StudentAttendance({ user }) {
       <div className="student-dashboard">
         <aside className="card student-sidebar">
           <h2>Joined Professors / Courses</h2>
-          <button className={`course-link ${!selectedCourseId ? "selected" : ""}`} onClick={() => selectCourse("")}>
+          <button disabled={loading || joining} className={`course-link ${!selectedCourseId ? "selected" : ""}`} onClick={() => selectCourse("")}>
             <span>All attendance</span>
           </button>
           {connections.map((connection) => (
-            <button className={`course-link ${selectedCourseId === connection._id ? "selected" : ""}`} key={connection._id} onClick={() => selectCourse(connection._id)}>
+            <button disabled={loading || joining} className={`course-link ${selectedCourseId === connection._id ? "selected" : ""}`} key={connection._id} onClick={() => selectCourse(connection._id)}>
               <span><strong>{connection.professorId?.fullName || "Professor"}</strong><small>{connection.courseName}</small></span>
             </button>
           ))}
@@ -530,7 +555,7 @@ function StudentAttendance({ user }) {
               <div><h2>Scan a Course QR</h2><p>Point your camera at a professor's active session QR code.</p></div>
               <video ref={videoRef} className="qr-scanner-video" autoPlay muted playsInline />
               {joining && <p className="muted">Connecting to course and verifying location...</p>}
-              <button className="secondary" onClick={() => setScanning(false)}>Cancel scanning</button>
+              <button className="secondary" disabled={joining} onClick={() => setScanning(false)}>Cancel scanning</button>
             </section>
           )}
           {scanMessage && <p className="notice">{scanMessage}</p>}
@@ -588,6 +613,10 @@ function StudentAttendance({ user }) {
           </section>
         </div>
       </div>
+      <LoadingOverlay
+        active={loading || joining}
+        message={joining ? "Joining course and checking campus location..." : "Loading attendance and courses..."}
+      />
     </section>
   );
 }
@@ -602,7 +631,7 @@ function QRCheckin({ user, authLoading }) {
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
   const [missingTokenDismissed, setMissingTokenDismissed] = useState(false);
-  const [loading, setLoading] = useState(Boolean(courseName));
+  const [loading, setLoading] = useState(false);
   const automaticCheckinToken = useRef("");
 
   useEffect(() => {
@@ -647,6 +676,7 @@ function QRCheckin({ user, authLoading }) {
       />
       {message && <p className="notice">{message}</p>}
       <button disabled={!token || loading} onClick={verify}>{loading ? "Verifying..." : error ? "Try Location Check-in Again" : "Verify My Campus Location"}</button>
+      <LoadingOverlay active={loading} message="Verifying campus location..." />
     </section>
   );
 }
@@ -678,7 +708,10 @@ function AdminPortal({ user }) {
         setSelectedId(data[0]?._id || "");
       })
       .catch((err) => {
-        if (active) setError(getFriendlyErrorMessage(err, "Unable to load professor accounts."));
+        if (active) {
+          setProfessors([]);
+          setError(getFriendlyErrorMessage(err, "Unable to load professor accounts."));
+        }
       });
     return () => { active = false; };
   }, []);
@@ -716,7 +749,11 @@ function AdminPortal({ user }) {
       setForm({ fullName: "", phone: "", email: "", courses: "", password: "" });
       setCreatedCredentials({ email: data.email, password: generatedPassword });
       setNotice("Professor account created. Share this generated password securely.");
-      loadProfessors().catch((err) => setError(getFriendlyErrorMessage(err, "Account created, but professor details could not be refreshed.")));
+      try {
+        await loadProfessors();
+      } catch (err) {
+        setError(getFriendlyErrorMessage(err, "Account created, but professor details could not be refreshed."));
+      }
     } catch (err) {
       setError(getFriendlyErrorMessage(err, "Unable to create the professor account."));
     } finally {
@@ -803,11 +840,15 @@ function AdminPortal({ user }) {
           </div>
         </div>
       </div>
+      <LoadingOverlay
+        active={professors === null || saving}
+        message={saving ? "Creating Professor account..." : "Loading professor accounts..."}
+      />
     </section>
   );
 }
 
-function StudentDetailModal({ student, history, loading, courseName, session, onClose, onMark }) {
+function StudentDetailModal({ student, history, loading, courseName, session, actionDisabled, onClose, onMark }) {
   if (!student) return null;
   return (
     <div className="modal-backdrop" role="presentation" onMouseDown={(event) => {
@@ -826,7 +867,7 @@ function StudentDetailModal({ student, history, loading, courseName, session, on
             <p>{student.field || student.department || "Student"}</p>
           </div>
         </div>
-        {session && <div className="actions"><button onClick={() => onMark("Present")}>Mark Present</button><button className="secondary" onClick={() => onMark("Leave")}>Mark Leave</button></div>}
+        {session && <div className="actions"><button disabled={actionDisabled} onClick={() => onMark("Present")}>Mark Present</button><button className="secondary" disabled={actionDisabled} onClick={() => onMark("Leave")}>Mark Leave</button></div>}
         <h3 className="subheading">Attendance history</h3>
         <div className="table-wrap">
           <table><thead><tr><th>Date</th><th>Time</th><th>Status</th><th>Snapshot</th></tr></thead>
@@ -865,7 +906,8 @@ function ProfessorPortal({ user }) {
   const [inviteSessionId, setInviteSessionId] = useState("");
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(Boolean(courseName));
+  const [busyAction, setBusyAction] = useState("");
 
   useEffect(() => {
     if (!courseName) return undefined;
@@ -889,6 +931,7 @@ function ProfessorPortal({ user }) {
   }, [courseName]);
 
   function selectCourse(nextCourse) {
+    if (!nextCourse || nextCourse === courseName || busyAction) return;
     setSelected(null);
     setSession(null);
     setInvite(null);
@@ -898,7 +941,9 @@ function ProfessorPortal({ user }) {
 
   async function addCourse(event) {
     event.preventDefault();
+    if (busyAction) return;
     setError("");
+    setBusyAction("Adding course...");
     try {
       const { data } = await api.post("/api/professor/courses", { courseName: newCourse });
       setCourses(data.courses);
@@ -911,12 +956,16 @@ function ProfessorPortal({ user }) {
       setNotice("Course added to your account.");
     } catch (err) {
       setError(getFriendlyErrorMessage(err, "Unable to add course."));
+    } finally {
+      setBusyAction("");
     }
   }
 
   async function createSession(event) {
     event.preventDefault();
+    if (busyAction) return;
     setError("");
+    setBusyAction("Creating attendance QR...");
     try {
       const { data } = await api.post("/api/sessions", { courseName, validityMinutes: minutes });
       setSession(data);
@@ -925,24 +974,31 @@ function ProfessorPortal({ user }) {
       setNotice("");
     } catch (err) {
       setError(getFriendlyErrorMessage(err, "Unable to create class session."));
+    } finally {
+      setBusyAction("");
     }
   }
 
   async function createInvite() {
+    if (busyAction) return;
     if (!inviteSessionId) {
       setError("Create a class session before generating a student enrollment QR.");
       return;
     }
+    setBusyAction("Generating enrollment QR...");
     try {
       const { data } = await api.post("/api/invites", { validityMinutes: 60, sessionId: inviteSessionId });
       setInvite(data);
       setError("");
     } catch (err) {
       setError(getFriendlyErrorMessage(err, "Unable to create enrollment QR."));
+    } finally {
+      setBusyAction("");
     }
   }
 
   async function openStudent(student) {
+    if (historyLoading || busyAction) return;
     setSelected(student);
     setHistory([]);
     setHistoryLoading(true);
@@ -957,24 +1013,33 @@ function ProfessorPortal({ user }) {
   }
 
   async function markAttendance(status) {
-    if (!session?._id || !selected) return;
+    if (busyAction || !session?._id || !selected) return;
+    setBusyAction("Updating attendance...");
     try {
       await api.put(`/api/attendance/${session._id}/${selected._id}`, { status });
-      await openStudent(selected);
+      setHistoryLoading(true);
+      const { data } = await api.get(`/api/students/${selected._id}/attendance`, { params: { courseName } });
+      setHistory(data);
       setNotice("Attendance updated.");
     } catch (err) {
       setError(getFriendlyErrorMessage(err, "Unable to update attendance."));
+    } finally {
+      setHistoryLoading(false);
+      setBusyAction("");
     }
   }
 
   async function endSession() {
-    if (!session?._id) return;
+    if (busyAction || !session?._id) return;
+    setBusyAction("Ending session...");
     try {
       await api.post(`/api/sessions/${session._id}/end`);
       setSession((current) => current ? { ...current, isActive: false } : current);
       setSessions((current) => current.map((item) => item._id === session._id ? { ...item, isActive: false } : item));
     } catch (err) {
       setError(getFriendlyErrorMessage(err, "Unable to end the session."));
+    } finally {
+      setBusyAction("");
     }
   }
 
@@ -996,7 +1061,7 @@ function ProfessorPortal({ user }) {
           <form className="sidebar-add-form" onSubmit={addCourse}>
             <label htmlFor="new-course">Add a course</label>
             <input id="new-course" value={newCourse} onChange={(event) => setNewCourse(event.target.value)} placeholder="Course name" required />
-            <button type="submit">Add Course</button>
+            <button type="submit" disabled={Boolean(busyAction)}>{busyAction === "Adding course..." ? "Adding..." : "Add Course"}</button>
           </form>
         </aside>
         <div className="portal-main">
@@ -1011,14 +1076,14 @@ function ProfessorPortal({ user }) {
               <h2>Class attendance session</h2>
               <form onSubmit={createSession}>
                 <label>Validity (minutes)<input type="number" min="1" max="180" value={minutes} onChange={(event) => setMinutes(event.target.value)} required /></label>
-                <button type="submit" disabled={!courseName}>Generate Attendance QR</button>
+                <button type="submit" disabled={!courseName || Boolean(busyAction)}>{busyAction === "Creating attendance QR..." ? "Generating..." : "Generate Attendance QR"}</button>
               </form>
               {session && <div className="qr-box">
                 <p className="qr-session-title">{courseName}</p>
                 <div className="qr-code-card"><QRCodeSVG value={session.qrUrl} size={180} /></div>
                 <p className="muted">Students use this QR to join and check in while the session is active.</p>
                 <p className="muted">Expires: {new Date(session.expiresAt).toLocaleString()}</p>
-                {session.isActive !== false && <button className="danger" onClick={endSession}>End Session</button>}
+                {session.isActive !== false && <button className="danger" disabled={Boolean(busyAction)} onClick={endSession}>{busyAction === "Ending session..." ? "Ending..." : "End Session"}</button>}
               </div>}
             </div>
             <div className="card">
@@ -1029,7 +1094,7 @@ function ProfessorPortal({ user }) {
                   {sessions.map((item) => <option key={item._id} value={item._id}>{item.title}</option>)}
                 </select>
               </label>
-              <button onClick={createInvite} disabled={!sessions.length}>Generate Enrollment QR</button>
+              <button onClick={createInvite} disabled={!sessions.length || Boolean(busyAction)}>{busyAction === "Generating enrollment QR..." ? "Generating..." : "Generate Enrollment QR"}</button>
               {invite && <div className="qr-box"><div className="qr-code-card"><QRCodeSVG value={invite.url} size={180} /></div><p>{invite.courseName}</p><p className="muted">Expires: {new Date(invite.expiresAt).toLocaleString()}</p></div>}
             </div>
           </div>
@@ -1040,7 +1105,7 @@ function ProfessorPortal({ user }) {
               <tbody>{loading
                 ? <tr><td colSpan="4" className="table-message">Loading students...</td></tr>
                 : students.map((student) => (
-                  <tr className="clickable" key={student._id} onClick={() => openStudent(student)}>
+                  <tr className={`clickable ${historyLoading ? "selected" : ""}`} key={student._id} onClick={() => openStudent(student)}>
                     <td>{student.studentId}</td><td>{student.fullName}</td><td>{student.field || student.department || "-"}</td><td>{student.email}</td>
                   </tr>
                 ))}
@@ -1057,7 +1122,11 @@ function ProfessorPortal({ user }) {
           </div>
         </div>
       </div>
-      <StudentDetailModal student={selected} history={history} loading={historyLoading} courseName={courseName} session={session} onClose={() => setSelected(null)} onMark={markAttendance} />
+      <StudentDetailModal student={selected} history={history} loading={historyLoading} courseName={courseName} session={session} actionDisabled={Boolean(busyAction) || historyLoading} onClose={() => setSelected(null)} onMark={markAttendance} />
+      <LoadingOverlay
+        active={loading || historyLoading || Boolean(busyAction)}
+        message={busyAction || (historyLoading ? "Loading student attendance..." : "Loading course, students, and sessions...")}
+      />
     </section>
   );
 }
@@ -1065,7 +1134,11 @@ function ProfessorPortal({ user }) {
 function App() {
   const auth = useAuth();
   return (
-    <Layout user={auth.user} logout={auth.logout}>
+    <Layout
+      user={auth.user}
+      logout={auth.logout}
+      loadingMessage={auth.loading ? "Checking your session..." : ""}
+    >
       <ErrorPopup message={auth.error} onClose={auth.clearError} />
       <Routes>
         <Route path="/" element={auth.loading ? null : <Navigate to={auth.user ? portalForRole(auth.user.role) : "/login"} replace />} />
